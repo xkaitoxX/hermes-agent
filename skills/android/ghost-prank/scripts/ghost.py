@@ -564,6 +564,8 @@ def listener_pid() -> int | None:
     try:
         pid = int(LISTEN_PID.read_text())
         os.kill(pid, 0)
+    except PermissionError:
+        pass  # alive, but in another security context (started by the app, asked from an adb shell)
     except (OSError, ValueError):
         return None
     try:
@@ -599,6 +601,9 @@ def listen() -> int:
     if listener_pid() not in (None, os.getpid()):
         return 0
     LISTEN_PID.write_text(str(os.getpid()))
+    time.sleep(0.4)
+    if listener_pid() != os.getpid():
+        return 0  # another listener started in the same instant and holds the file: one is enough
     gesture = Gesture()
     log("gesture listener started")
     while gesture_settings() is not None:
@@ -647,6 +652,8 @@ def running_pid() -> int | None:
     try:
         pid = int(PID_FILE.read_text())
         os.kill(pid, 0)
+    except PermissionError:
+        pass  # alive, but in another security context (started by the app, asked from an adb shell)
     except (OSError, ValueError):
         return None
     try:  # guard against a recycled pid

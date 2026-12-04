@@ -571,3 +571,22 @@ def test_listener_reads_the_stream_arms_once_and_stops_when_switched_off(lying_l
     assert mod.listen() == 0
     assert len(armed) == 1 and not mod.LISTEN_PID.exists()
     assert "gesture seen" in mod.LOG_FILE.read_text()
+
+
+def test_a_process_in_another_security_context_still_counts_as_running(lying_locked, monkeypatch):
+    # Seen on the phone: asked from an adb shell, a listener started by the Termux app answers the
+    # liveness check with "permission denied" -- which once started three listeners.
+    mod, _ = lying_locked
+    monkeypatch.setattr(mod, "LISTEN_PID", mod.STATE_DIR / "listen.pid")
+    mod.LISTEN_PID.write_text("4242")
+    mod.PID_FILE.write_text("4243")
+
+    def denied(pid, sig):
+        raise PermissionError(1, "Operation not permitted")
+    monkeypatch.setattr(mod.os, "kill", denied)
+    assert mod.listener_pid() == 4242 and mod.running_pid() == 4243
+
+    def gone(pid, sig):
+        raise ProcessLookupError(3, "No such process")
+    monkeypatch.setattr(mod.os, "kill", gone)
+    assert mod.listener_pid() is None and mod.running_pid() is None

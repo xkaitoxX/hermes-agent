@@ -294,6 +294,8 @@ def _ghost_pid() -> int | None:
     try:
         pid = int((GHOST_DIR / "ghost.pid").read_text())
         os.kill(pid, 0)
+    except PermissionError:
+        pass  # alive, but started from another security context
     except (OSError, ValueError):
         return None
     try:  # a stale pid file whose number now belongs to something else
