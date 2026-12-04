@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ghost mode: a harmless prank -- the phone "moves by itself" for a couple of minutes.
 
-    ghost.py gesture on|off                                               secret trigger: volume down, up, down, up
+    ghost.py gesture on|off                                               secret trigger: volume buttons in turn, 4 presses
     ghost.py button                                                       put the trigger in the notifications
     ghost.py start [--minutes 2] [--delay 20] [--voice] [--say "text"]   start (after a delay)
     ghost.py allow-unlock on|off                                          may it unlock a locked phone?
@@ -538,23 +538,27 @@ def remove_button() -> None:
 
 
 # ---------------------------------------------------------------- the secret gesture
-GESTURE = ("minus", "plus", "minus", "plus")   # volume down, up, down, up
-GESTURE_GAP_S = 1.5                            # at most this long between two presses
+GESTURE_PRESSES = 4                            # four presses, a different volume button each time
+GESTURE_GAP_S = 2.0                            # at most this long between two presses
+BUZZ_MS = 200                                  # long enough to feel through a pocket
 _VOLUME_KEY_RE = re.compile(r"KEY_VOLUME(UP|DOWN)\s+DOWN")
 
 
 class Gesture:
-    """Recognises volume down-up-down-up, pressed briskly. Nets to no volume change, is not
-    something a hand does by accident, and works with the screen off or the phone in a pocket."""
+    """Recognises the two volume buttons pressed in turn, four presses (down-up-down-up, or
+    up-down-up-down: the first try by the owner showed that insisting on one order is too easy to
+    get wrong). Nets to no volume change, is not something a hand does by accident -- turning the
+    volume up or down presses the SAME button repeatedly, which starts the count again -- and works
+    with the screen off or the phone in a pocket."""
 
     def __init__(self) -> None:
         self.seq: list[tuple[str, float]] = []
 
     def feed(self, key: str, when: float) -> bool:
-        if self.seq and when - self.seq[-1][1] > GESTURE_GAP_S:
-            self.seq = []
-        self.seq = (self.seq + [(key, when)])[-len(GESTURE):]
-        if tuple(k for k, _ in self.seq) == GESTURE:
+        if self.seq and (when - self.seq[-1][1] > GESTURE_GAP_S or self.seq[-1][0] == key):
+            self.seq = []          # a pause, or the same button twice: count again from this press
+        self.seq.append((key, when))
+        if len(self.seq) >= GESTURE_PRESSES:
             self.seq = []
             return True
         return False
@@ -644,8 +648,8 @@ def listen() -> int:
 
 def _buzz(times: int) -> None:
     for _ in range(times):
-        _api("termux-vibrate", "-f", "-d", "60")
-        time.sleep(0.15)
+        _api("termux-vibrate", "-f", "-d", str(BUZZ_MS))
+        time.sleep(BUZZ_MS / 1000 + 0.2)
 
 
 # ---------------------------------------------------------------- start / stop
@@ -758,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--voice", action="store_true", help="buttons start the prank with whispering")
     b.add_argument("--quiet", action="store_true")
     b.add_argument("--if-wanted", action="store_true", help="only re-post it if it was switched on before")
-    g = sub.add_parser("gesture", help="secret trigger: volume down, up, down, up. on | off")
+    g = sub.add_parser("gesture", help="secret trigger: the two volume buttons in turn, four presses. on | off")
     g.add_argument("state", nargs="?", choices=["on", "off"])
     g.add_argument("--delay", type=float, default=None, help="seconds from the gesture to the show (default 300)")
     g.add_argument("--minutes", type=float, default=None, help="how long the show lasts (default 3)")
@@ -814,7 +818,8 @@ def main(argv: list[str] | None = None) -> int:
             print("could not start the gesture listener")
             return 1
         if not args.if_wanted:
-            print(f"Gesture on: press volume DOWN, UP, DOWN, UP briskly. One short buzz = armed; the show starts "
+            print(f"Gesture on: press the two volume buttons in turn, four presses -- DOWN, UP, DOWN, UP "
+                  f"(or UP, DOWN, UP, DOWN), under two seconds apart. One buzz = armed; the show starts "
                   f"{cfg['delay']:g} s later and lasts {cfg['minutes']:g} min. It works with the screen off.")
         return 0
     if args.cmd == "button":

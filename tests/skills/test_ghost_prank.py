@@ -394,12 +394,12 @@ def test_arming_on_a_locked_phone_never_grants_unlocking(lying_locked, monkeypat
     assert mod.main(["start", "--delay", "300", "--buzz"]) == 0              # the pocket gesture: armed ...
     assert "--may-unlock" not in spawned[0]                                   # ... but it can never unlock
     assert sim["sent"] == []                                                  # and nothing was sent to a locked phone
-    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 1       # one buzz = armed
+    assert sim["api"].count(("termux-vibrate", "-f", "-d", str(mod.BUZZ_MS))) == 1       # one buzz = armed
     sim.update(locked=False, awake=True, call=True)
     spawned.clear()
     sim["api"].clear()
     assert mod.main(["start", "--buzz"]) == 1 and spawned == []              # never during a call
-    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 3       # three buzzes = refused
+    assert sim["api"].count(("termux-vibrate", "-f", "-d", str(mod.BUZZ_MS))) == 3       # three buzzes = refused
     sim["call"] = False
     assert mod.main(["start", "--delay", "300"]) == 0 and "--may-unlock" in spawned[0]   # armed with the phone open
     assert ("cmd statusbar collapse", mod_home()) in sim["sent"] and sim["front"] == mod_home()
@@ -512,6 +512,15 @@ def test_gesture_is_down_up_down_up_pressed_briskly(ghost):
     assert not any(g.feed(k, t) for k, t in zip(("plus", "minus", "plus", "plus"), (0, 0.3, 0.6, 0.9)))
     g = mod.Gesture()                                                                    # extra presses before it still count
     assert [g.feed(k, t) for k, t in zip(("minus", "minus", "plus", "minus", "plus"), (0, 0.3, 0.6, 0.9, 1.2))][-1] is True
+    g = mod.Gesture()                                                                    # starting with the upper button works too
+    assert [g.feed(k, t) for k, t in zip(("plus", "minus", "plus", "minus"), (0, 0.5, 1.0, 1.5))] == [False, False, False, True]
+    g = mod.Gesture()                                                                    # unhurried: 1.8 s between presses
+    assert [g.feed(k, t) for k, t in zip(("minus", "plus", "minus", "plus"), (0, 1.8, 3.6, 5.4))][-1] is True
+    g = mod.Gesture()     # what the owner really pressed on 4 Dec: down, down ... down, up -- and then three ups
+    assert not any(g.feed(k, t) for k, t in zip(("minus", "minus", "minus", "plus"), (0, 0.9, 6.4, 7.1)))
+    assert not any(g.feed("plus", t) for t in (100, 100.5, 101.3))
+    g = mod.Gesture()     # one match does not leave half a gesture behind
+    assert [g.feed(k, t) for k, t in zip(("minus", "plus", "minus", "plus", "minus", "plus"), (0, .4, .8, 1.2, 1.6, 2.0))].count(True) == 1
 
 
 def test_only_volume_key_presses_are_read_from_the_event_stream(ghost):

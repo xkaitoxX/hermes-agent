@@ -33,10 +33,18 @@ $GHOST status                      # running? why did it end?
 ## The discreet way: the volume-key gesture
 
 `gesture on` starts a small listener (kept running by the intouch service, also after a restart).
-Press **volume down, up, down, up** briskly -- it works with the screen off and the phone in a
-pocket, and leaves the volume where it was. One short buzz = armed; five minutes later the show
-starts and lasts three. Three quick buzzes = refused. Armed on a locked phone, the prank can never
-unlock it (see below). The listener only looks at volume-key presses; nothing is recorded.
+Press **the two volume buttons in turn, four presses** -- the lower button, the upper, the lower,
+the upper (starting with the upper one works too), each under two seconds after the last. Say it
+to the owner in those words: "down, up, down, up" was once read as "push the button down and let
+it up, twice". It works with the screen off and the phone in a pocket, and leaves the volume where
+it was. One buzz about a second after the last press = armed; five minutes later the show starts
+and lasts three. Three buzzes = refused. Armed on a locked phone, the prank can never unlock it
+(see below). The listener only looks at volume-key presses; nothing is recorded.
+
+To test the gesture without a finger: `sendevent` is denied to the shell, but Android's own
+`uinput` tool (`adb shell uinput file.json`, register a device with EV_KEY and keys 114/115, then
+`inject` events) makes real key events that the listener sees. Check `dumpsys audio | grep adjust`
+for what the owner actually pressed, and `dumpsys vibrator_manager | grep termux` for the buzz.
 
 ## Alternative: the trigger button
 
