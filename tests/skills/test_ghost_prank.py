@@ -386,24 +386,26 @@ def test_switch_on_but_armed_from_the_lock_screen_never_unlocks(lying_locked):
     assert sim["unlocks"] == 0 and sim["locked"] is True
 
 
-def test_start_refuses_on_a_locked_phone_and_during_a_call(lying_locked, monkeypatch, capsys):
+def test_arming_on_a_locked_phone_never_grants_unlocking(lying_locked, monkeypatch, capsys):
     mod, sim = lying_locked
     spawned = []
-    monkeypatch.setattr(mod, "_spawn", lambda cmd: (spawned.append(cmd), True)[1])
-    assert mod.main(["start", "--delay", "300", "--buzz"]) == 1 and spawned == []     # locked: arms nothing
-    assert "Unlock the phone first" in capsys.readouterr().out
-    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 3                 # three buzzes = refused
+    monkeypatch.setattr(mod, "_spawn", lambda cmd, alive=None, name="launch": (spawned.append(cmd), True)[1])
+    mod.ALLOW_UNLOCK_FILE.touch()                                            # even with the switch on
+    assert mod.main(["start", "--delay", "300", "--buzz"]) == 0              # the pocket gesture: armed ...
+    assert "--may-unlock" not in spawned[0]                                   # ... but it can never unlock
+    assert sim["sent"] == []                                                  # and nothing was sent to a locked phone
+    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 1       # one buzz = armed
     sim.update(locked=False, awake=True, call=True)
-    assert mod.main(["start"]) == 1 and spawned == []
-    sim["call"] = False
-    sim["api"].clear()
-    assert mod.main(["start", "--delay", "300", "--buzz"]) == 0
-    assert "--may-unlock" not in spawned[0]                                             # switch is off
-    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 1                 # one buzz = armed
-    assert ("cmd statusbar collapse", mod_home()) in sim["sent"] and sim["front"] == mod_home()
-    mod.ALLOW_UNLOCK_FILE.touch()
     spawned.clear()
-    assert mod.main(["start", "--delay", "300"]) == 0 and "--may-unlock" in spawned[0]
+    sim["api"].clear()
+    assert mod.main(["start", "--buzz"]) == 1 and spawned == []              # never during a call
+    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 3       # three buzzes = refused
+    sim["call"] = False
+    assert mod.main(["start", "--delay", "300"]) == 0 and "--may-unlock" in spawned[0]   # armed with the phone open
+    assert ("cmd statusbar collapse", mod_home()) in sim["sent"] and sim["front"] == mod_home()
+    mod.ALLOW_UNLOCK_FILE.unlink()
+    spawned.clear()
+    assert mod.main(["start"]) == 0 and "--may-unlock" not in spawned[0]     # switch off: never
 
 
 def mod_home():
@@ -496,3 +498,76 @@ def test_home_is_pressed_at_once_after_the_ghosts_unlock(lying_locked):
     _run(mod)
     i = sim["sent"].index(("input keyevent 3", "com.whatsapp/.Conversation"))
     assert not [c for c, f in sim["sent"][:i] if f.startswith("com.whatsapp")]   # nothing before it in that app
+
+
+# ---------------------------------------------------------------- the secret gesture
+def test_gesture_is_down_up_down_up_pressed_briskly(ghost):
+    mod, _ = ghost
+    g = mod.Gesture()
+    assert [g.feed(k, t) for k, t in zip(("minus", "plus", "minus", "plus"), (0, 0.4, 0.8, 1.2))] == [False, False, False, True]
+    assert [g.feed(k, t) for k, t in zip(("minus", "plus", "minus", "plus"), (10, 10.4, 12.5, 12.9))] == [False] * 4   # a pause
+    g = mod.Gesture()
+    assert not any(g.feed("minus", t) for t in (0, 0.2, 0.4, 0.6, 0.8))                  # turning the volume down
+    g = mod.Gesture()
+    assert not any(g.feed(k, t) for k, t in zip(("plus", "minus", "plus", "plus"), (0, 0.3, 0.6, 0.9)))
+    g = mod.Gesture()                                                                    # extra presses before it still count
+    assert [g.feed(k, t) for k, t in zip(("minus", "minus", "plus", "minus", "plus"), (0, 0.3, 0.6, 0.9, 1.2))][-1] is True
+
+
+def test_only_volume_key_presses_are_read_from_the_event_stream(ghost):
+    mod, _ = ghost
+    rx = mod._VOLUME_KEY_RE
+    assert rx.search("/dev/input/event3: EV_KEY       KEY_VOLUMEDOWN       DOWN").group(1) == "DOWN"
+    assert rx.search("/dev/input/event0: EV_KEY       KEY_VOLUMEUP         DOWN").group(1) == "UP"
+    assert not rx.search("/dev/input/event3: EV_KEY       KEY_VOLUMEDOWN       UP")      # the release
+    assert not rx.search("/dev/input/event6: EV_KEY       KEY_POWER            DOWN")
+    assert not rx.search("/dev/input/event2: EV_ABS       ABS_MT_POSITION_X    0000021c")   # touches are ignored
+
+
+def test_gesture_arms_with_the_owners_settings_and_listener_follows_the_switch(lying_locked, monkeypatch, capsys):
+    mod, sim = lying_locked
+    monkeypatch.setattr(mod, "GESTURE_FILE", mod.STATE_DIR / "gesture.json")
+    monkeypatch.setattr(mod, "LISTEN_PID", mod.STATE_DIR / "listen.pid")
+    spawned = []
+    monkeypatch.setattr(mod, "_spawn", lambda cmd, alive=None, name="launch": (spawned.append((cmd, name)), True)[1])
+    assert mod.main(["gesture", "--if-wanted"]) == 0 and spawned == []                  # off: nothing runs
+    assert mod.main(["gesture", "on", "--delay", "300", "--minutes", "3"]) == 0
+    assert spawned and spawned[0][0][-1] == "listen" and spawned[0][1] == "listen"
+    assert "DOWN, UP, DOWN, UP" in capsys.readouterr().out
+    assert mod.gesture_settings() == {"delay": 300.0, "minutes": 3.0, "voice": False}
+    ran = []
+    monkeypatch.setattr(mod.subprocess, "run", lambda cmd, **k: ran.append(cmd))
+    mod.arm_from_gesture(mod.gesture_settings())
+    assert ran and ran[0][2:] == ["start", "--delay=300.0", "--minutes=3.0", "--buzz"]
+    assert "--may-unlock" not in ran[0]                                                   # only `start` decides that
+    mod.main(["gesture", "on", "--delay", "99999"])
+    assert mod.gesture_settings()["delay"] == 600                                         # capped at 10 minutes
+    assert mod.main(["gesture", "off"]) == 0 and mod.gesture_settings() is None
+
+
+def test_listener_reads_the_stream_arms_once_and_stops_when_switched_off(lying_locked, monkeypatch):
+    mod, sim = lying_locked
+    monkeypatch.setattr(mod, "GESTURE_FILE", mod.STATE_DIR / "gesture.json")
+    monkeypatch.setattr(mod, "LISTEN_PID", mod.STATE_DIR / "listen.pid")
+    mod.GESTURE_FILE.write_text(json.dumps({"delay": 300, "minutes": 3, "voice": False}))
+    lines = ["/dev/input/event3: EV_KEY       KEY_VOLUMEDOWN       DOWN", "/dev/input/event3: EV_KEY       KEY_VOLUMEDOWN       UP",
+             "/dev/input/event0: EV_KEY       KEY_VOLUMEUP         DOWN", "/dev/input/event0: EV_KEY       KEY_VOLUMEUP         UP",
+             "/dev/input/event3: EV_KEY       KEY_VOLUMEDOWN       DOWN", "/dev/input/event0: EV_KEY       KEY_VOLUMEUP         DOWN",
+             "/dev/input/event2: EV_ABS       ABS_MT_POSITION_X    0000021c"]
+    armed = []
+
+    def arm(cfg):
+        armed.append(cfg)
+        mod.GESTURE_FILE.unlink()                                                         # owner switches it off
+
+    class Stream:
+        stdout = iter(lines)
+
+        def kill(self):
+            pass
+    monkeypatch.setattr(mod, "arm_from_gesture", arm)
+    monkeypatch.setattr(mod.phone, "_adb_bin", lambda: "adb")
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: Stream())
+    assert mod.listen() == 0
+    assert len(armed) == 1 and not mod.LISTEN_PID.exists()
+    assert "gesture seen" in mod.LOG_FILE.read_text()

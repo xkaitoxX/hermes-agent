@@ -19,7 +19,9 @@ few minutes later it starts acting by itself. `ghost.py` does that, using the ph
 
 ```bash
 GHOST="python ~/.hermes/skills/android/ghost-prank/scripts/ghost.py"
-$GHOST button                      # put the trigger in the notifications (once)
+$GHOST gesture on                  # secret trigger: volume DOWN, UP, DOWN, UP  (gesture off to remove)
+$GHOST gesture on --delay 120 --minutes 2   # change what the gesture starts
+$GHOST button                      # or: a trigger in the notifications (once)
 $GHOST button --off                # take it away again
 $GHOST start --delay 300           # or arm it from here: begins in 5 minutes, lasts 2
 $GHOST start --delay 60 --minutes 3 --voice --say "Hello Sam"
@@ -28,14 +30,24 @@ $GHOST stop                        # stop now
 $GHOST status                      # running? why did it end?
 ```
 
-## The discreet way: the trigger button
+## The discreet way: the volume-key gesture
+
+`gesture on` starts a small listener (kept running by the intouch service, also after a restart).
+Press **volume down, up, down, up** briskly -- it works with the screen off and the phone in a
+pocket, and leaves the volume where it was. One short buzz = armed; five minutes later the show
+starts and lasts three. Three quick buzzes = refused. Armed on a locked phone, the prank can never
+unlock it (see below). The listener only looks at volume-key presses; nothing is recorded.
+
+## Alternative: the trigger button
+
+On a phone with many notifications the button is buried far down the shade -- prefer the gesture.
 
 `button` puts a permanent notification called **Timer** in the shade, with three buttons:
 **5 min**, **1 min**, **Stop**.
 
-1. With the phone unlocked, pull the notification shade down and tap **5 min**.
-   One short buzz = armed. Three quick buzzes = refused (locked phone, a call, a shift soon, one
-   already running, or the phone cannot be controlled). Two buzzes = stopped.
+1. Pull the notification shade down and tap **5 min**.
+   One short buzz = armed. Three quick buzzes = refused (a call, a shift soon, one already
+   running, or the phone cannot be controlled). Two buzzes = stopped.
 2. The phone goes to its home screen by itself. Put it down (it may lock) and walk away.
 3. Five minutes later the screen lights up by itself and the show starts; it ends after 3 minutes.
 

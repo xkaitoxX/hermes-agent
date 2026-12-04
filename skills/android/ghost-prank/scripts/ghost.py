@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Ghost mode: a harmless prank -- the phone "moves by itself" for a couple of minutes.
 
+    ghost.py gesture on|off                                               secret trigger: volume down, up, down, up
     ghost.py button                                                       put the trigger in the notifications
     ghost.py start [--minutes 2] [--delay 20] [--voice] [--say "text"]   start (after a delay)
     ghost.py allow-unlock on|off                                          may it unlock a locked phone?
@@ -55,6 +56,8 @@ ALLOW_UNLOCK_FILE = STATE_DIR / "allow_unlock"   # the owner's own choice: `ghos
 ALLOW_UNLOCK_HOURS = 12                          # ... which switches itself off again after this long
 OPENED_FILE = STATE_DIR / "opened_by_ghost"      # exists from the ghost's unlock until the phone is locked again
 BUTTON_FILE = STATE_DIR / "button.json"          # the trigger notification is wanted (re-posted after a restart)
+GESTURE_FILE = STATE_DIR / "gesture.json"        # the volume-key trigger is wanted, and what it starts
+LISTEN_PID = STATE_DIR / "listen.pid"
 KEYGUARD = "isKeyguardShowing=true"              # what `dumpsys window` says while the phone is locked
 
 MAX_MINUTES = 10
@@ -534,6 +537,105 @@ def remove_button() -> None:
     _api("termux-notification-remove", "ghost-trigger")
 
 
+# ---------------------------------------------------------------- the secret gesture
+GESTURE = ("minus", "plus", "minus", "plus")   # volume down, up, down, up
+GESTURE_GAP_S = 1.5                            # at most this long between two presses
+_VOLUME_KEY_RE = re.compile(r"KEY_VOLUME(UP|DOWN)\s+DOWN")
+
+
+class Gesture:
+    """Recognises volume down-up-down-up, pressed briskly. Nets to no volume change, is not
+    something a hand does by accident, and works with the screen off or the phone in a pocket."""
+
+    def __init__(self) -> None:
+        self.seq: list[tuple[str, float]] = []
+
+    def feed(self, key: str, when: float) -> bool:
+        if self.seq and when - self.seq[-1][1] > GESTURE_GAP_S:
+            self.seq = []
+        self.seq = (self.seq + [(key, when)])[-len(GESTURE):]
+        if tuple(k for k, _ in self.seq) == GESTURE:
+            self.seq = []
+            return True
+        return False
+
+
+def listener_pid() -> int | None:
+    try:
+        pid = int(LISTEN_PID.read_text())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    try:
+        if b"ghost.py" not in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return None
+    except OSError:
+        pass
+    return pid
+
+
+def gesture_settings() -> dict | None:
+    try:
+        cfg = json.loads(GESTURE_FILE.read_text())
+        return cfg if isinstance(cfg, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def arm_from_gesture(cfg: dict) -> None:
+    cmd = [sys.executable, str(Path(__file__).resolve()), "start", f"--delay={_clamp(cfg.get('delay', 300), 0, MAX_DELAY_S)}",
+           f"--minutes={_clamp(cfg.get('minutes', 3), 0.2, MAX_MINUTES)}", "--buzz"] + (["--voice"] if cfg.get("voice") else [])
+    try:
+        subprocess.run(cmd, capture_output=True, timeout=90)
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"gesture: could not arm: {exc!r}"[:150])
+
+
+def listen() -> int:
+    """Wait for the gesture, for as long as it is switched on. Reads the phone's key events (only
+    the volume keys are looked at; nothing is recorded) through the phone-control link, and
+    reconnects by itself when that link drops."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    if listener_pid() not in (None, os.getpid()):
+        return 0
+    LISTEN_PID.write_text(str(os.getpid()))
+    gesture = Gesture()
+    log("gesture listener started")
+    while gesture_settings() is not None:
+        proc = None
+        try:
+            phone.ensure_connected()
+            proc = subprocess.Popen([phone._adb_bin(), "-s", phone.SERIAL, "shell", "getevent", "-lq"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True)
+            for line in proc.stdout:
+                m = _VOLUME_KEY_RE.search(line)
+                if not m:
+                    continue
+                cfg = gesture_settings()
+                if cfg is None:
+                    break
+                if gesture.feed("plus" if m.group(1) == "UP" else "minus", time.time()):
+                    log("gesture seen")
+                    arm_from_gesture(cfg)
+        except (PhoneError, OSError):
+            pass
+        finally:
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        if gesture_settings() is not None:
+            time.sleep(20)  # the link dropped: try again shortly
+    try:
+        if LISTEN_PID.read_text().strip() == str(os.getpid()):
+            LISTEN_PID.unlink()
+    except OSError:
+        pass
+    log("gesture listener stopped")
+    return 0
+
+
 def _buzz(times: int) -> None:
     for _ in range(times):
         _api("termux-vibrate", "-f", "-d", "60")
@@ -593,12 +695,13 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _spawn(cmd: list[str]) -> bool:
-    """Start the ghost in the background. Preferably inside the Termux app itself (its own service
-    runs it), so that it survives the five-minute wait whatever started it -- a notification
-    button, an adb shell, a Hermes tool call. Falls back to a plain background process."""
+def _spawn(cmd: list[str], alive=None, name: str = "launch") -> bool:
+    """Start a ghost process in the background. Preferably inside the Termux app itself (its own
+    service runs it), so that it survives whatever started it -- a notification button, an adb
+    shell, a Hermes tool call. Falls back to a plain background process."""
+    running_pid = alive or globals()["running_pid"]
     line = " ".join(shlex.quote(c) for c in cmd)
-    launcher = STATE_DIR / "launch.sh"
+    launcher = STATE_DIR / f"{name}.sh"
     try:
         env = "".join(f"export {k}={shlex.quote(os.environ[k])}\n" for k in
                       ("XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "PHONE_ADB_SERIAL") if os.environ.get(k))
@@ -647,6 +750,13 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--voice", action="store_true", help="buttons start the prank with whispering")
     b.add_argument("--quiet", action="store_true")
     b.add_argument("--if-wanted", action="store_true", help="only re-post it if it was switched on before")
+    g = sub.add_parser("gesture", help="secret trigger: volume down, up, down, up. on | off")
+    g.add_argument("state", nargs="?", choices=["on", "off"])
+    g.add_argument("--delay", type=float, default=None, help="seconds from the gesture to the show (default 300)")
+    g.add_argument("--minutes", type=float, default=None, help="how long the show lasts (default 3)")
+    g.add_argument("--voice", action="store_true")
+    g.add_argument("--if-wanted", action="store_true", help="only make sure the listener runs if it is switched on")
+    sub.add_parser("listen")
     u = sub.add_parser("allow-unlock", help="may the ghost unlock a locked phone with your saved PIN? on | off")
     u.add_argument("state", choices=["on", "off"])
     args = p.parse_args(argv)
@@ -665,6 +775,39 @@ def main(argv: list[str] | None = None) -> int:
         else:
             ALLOW_UNLOCK_FILE.unlink(missing_ok=True)
             print("Off: a locked phone stays locked; its screen only lights up, blinks, buzzes and flickers.")
+        return 0
+    if args.cmd == "listen":
+        return listen()
+    if args.cmd == "gesture":
+        if args.state == "off":
+            GESTURE_FILE.unlink(missing_ok=True)
+            pid = listener_pid()
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            LISTEN_PID.unlink(missing_ok=True)
+            print("gesture off")
+            return 0
+        if args.state == "on":
+            old = gesture_settings() or {}
+            GESTURE_FILE.write_text(json.dumps({
+                "delay": _clamp(args.delay if args.delay is not None else old.get("delay", 300), 0, MAX_DELAY_S),
+                "minutes": _clamp(args.minutes if args.minutes is not None else old.get("minutes", 3), 0.2, MAX_MINUTES),
+                "voice": bool(args.voice or old.get("voice"))}))
+        cfg = gesture_settings()
+        if cfg is None:
+            if not args.if_wanted:
+                print("gesture is off  (ghost.py gesture on)")
+            return 0
+        me = [sys.executable, str(Path(__file__).resolve()), "listen"]
+        if not listener_pid() and not _spawn(me, alive=listener_pid, name="listen"):
+            print("could not start the gesture listener")
+            return 1
+        if not args.if_wanted:
+            print(f"Gesture on: press volume DOWN, UP, DOWN, UP briskly. One short buzz = armed; the show starts "
+                  f"{cfg['delay']:g} s later and lasts {cfg['minutes']:g} min. It works with the screen off.")
         return 0
     if args.cmd == "button":
         if args.off:
@@ -691,6 +834,8 @@ def main(argv: list[str] | None = None) -> int:
         pid = running_pid()
         last = LOG_FILE.read_text().splitlines()[-3:] if LOG_FILE.exists() else []
         print(("ghost is running (pid %d)" % pid) if pid else "no ghost is running")
+        print("gesture: " + ("on, listening" if listener_pid() else "on, listener NOT running" if gesture_settings()
+                             else "off") + " | button: " + ("on" if BUTTON_FILE.exists() else "off"))
         print("locked phone: " + ("the ghost may unlock it (allow-unlock on)" if unlock_switch_on()
                                   else "stays locked (allow-unlock off)"))
         print("\n".join(last))
@@ -714,8 +859,8 @@ def main(argv: list[str] | None = None) -> int:
             unlocked_now = st["awake"] and not st["locked"]
             if phone.in_call():
                 refusal = "Not during a phone call."
-            elif not unlocked_now:
-                refusal = "Unlock the phone first: the prank can only be armed on an unlocked phone."
+            # Armed on a locked phone (the pocket gesture, or anyone pressing the button on the
+            # lock screen): allowed, but that run can never unlock anything -- see --may-unlock.
         except PhoneError as exc:
             refusal = "I can't control the phone right now: " + (str(exc).splitlines() or [""])[0][:80]
     if refusal:
@@ -729,11 +874,12 @@ def main(argv: list[str] | None = None) -> int:
     cmd += (["--voice"] if args.voice else []) + ([f"--say={args.say}"] if args.say else [])
     cmd += [f"--seed={args.seed}"] if args.seed is not None else []
     cmd += ["--may-unlock"] if unlocked_now and unlock_switch_on() else []
-    try:  # close the notification shade and go to the home screen, so that is what the phone locks on
-        phone.shell("cmd statusbar collapse")
-        phone.shell("input keyevent 3")
-    except PhoneError:
-        pass
+    if unlocked_now:
+        try:  # close the notification shade and go to the home screen, so that is what the phone locks on
+            phone.shell("cmd statusbar collapse")
+            phone.shell("input keyevent 3")
+        except PhoneError:
+            pass
     if not _spawn(cmd):
         if args.buzz:
             _buzz(3)

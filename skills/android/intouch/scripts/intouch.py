@@ -304,6 +304,21 @@ def _ghost_pid() -> int | None:
     return pid
 
 
+def keep_ghost_triggers(button: bool = False) -> None:
+    """The owner's prank triggers do not survive a restart by themselves: the notification button is
+    re-posted (at service start) and the volume-key listener is kept running -- each only if the
+    owner switched it on. Costs nothing when they are off."""
+    ghost = Path(__file__).resolve().parents[2] / "ghost-prank" / "scripts" / "ghost.py"
+    wanted = [(["button", "--if-wanted", "--quiet"], GHOST_DIR / "button.json")] if button else []
+    wanted.append((["gesture", "--if-wanted"], GHOST_DIR / "gesture.json"))
+    for cmd, mark in wanted:
+        try:
+            if ghost.exists() and mark.exists():
+                subprocess.run([sys.executable, str(ghost)] + cmd, capture_output=True, timeout=40)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def close_what_the_ghost_left_open() -> None:
     """The prank may unlock the phone (if the owner allowed it) and locks it again itself. If its
     process was killed in between, its mark is still there: lock the phone now."""
@@ -2073,6 +2088,11 @@ class _Service:
                 log("phone-control link is down")
         elif not self.link_ok:
             log("phone-control link is back")
+            if shutil.which("termux-notification-remove"):  # the "I'm OFF" notice is no longer true
+                try:
+                    subprocess.run(["termux-notification-remove", "intouch-link"], capture_output=True, timeout=15)
+                except (OSError, subprocess.SubprocessError):
+                    pass
         self.link_gap = 30.0 if ok else min(300.0, self.link_gap * 2)
         self.link_ok = ok
         return ok
@@ -2275,13 +2295,8 @@ def daemon(cfg: dict) -> None:
         audit("service", "failed", "running from a USB shell: it will stop when the cable is unplugged")
     prune_audit()
     keep_watchdog()
-    try:  # the owner's prank trigger (a notification with buttons) is lost on a restart: put it back
-        ghost = Path(__file__).resolve().parents[2] / "ghost-prank" / "scripts" / "ghost.py"
-        if ghost.exists():
-            subprocess.run([sys.executable, str(ghost), "button", "--if-wanted", "--quiet"],
-                           capture_output=True, timeout=40)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    keep_ghost_triggers(button=True)
+    ghost_checked = time.time()
     watchdog_renewed = time.time()
     me = Path(__file__).resolve()
     sources = [me, me.parents[2] / "phone-control" / "scripts" / "phone.py"]
@@ -2293,6 +2308,9 @@ def daemon(cfg: dict) -> None:
         except Exception as exc:  # never let one bad tick stop the service
             log(f"service error (continuing): {exc!r}\n" + traceback.format_exc(limit=4))
         time.sleep(30)
+        if time.time() - ghost_checked > 600:
+            keep_ghost_triggers()
+            ghost_checked = time.time()
         if time.time() - watchdog_renewed > 6 * 3600:
             keep_watchdog()
             watchdog_renewed = time.time()
