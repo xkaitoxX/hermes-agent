@@ -75,7 +75,8 @@ def _adb_bin() -> str:
 def adb(*args: str, timeout: float = 30, check: bool = True, serial: bool = True) -> str:
     cmd = [_adb_bin()] + (["-s", SERIAL] if serial else []) + list(args)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                              stdin=subprocess.DEVNULL)  # adb shell would otherwise swallow our caller's stdin
     except subprocess.TimeoutExpired as exc:
         raise PhoneError(f"adb timed out: {_shown(args)}") from exc
     if check and proc.returncode != 0:
