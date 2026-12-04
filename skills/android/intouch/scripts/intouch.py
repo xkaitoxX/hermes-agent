@@ -272,6 +272,8 @@ def user_is_busy(cfg: dict) -> bool:
     """True when the screen is on, unlocked and showing some other app -- someone is using the phone.
     Routine schedule reads wait for an idle phone (locked, off, or on the home screen) instead of
     taking over the screen. Book-on attempts don't wait: that is the job the user asked for."""
+    if _ghost_pid():
+        return True  # the owner's "ghost" prank is armed or running (the phone may be lying locked): reads wait
     try:
         if phone.in_call():
             return True
@@ -281,8 +283,6 @@ def user_is_busy(cfg: dict) -> bool:
         fg = phone.foreground().lower()
     except PhoneError:
         return False
-    if _ghost_pid():
-        return True  # the owner's "ghost" prank is running: a routine read can wait
     idle = ("launcher", "systemui", cfg["package"].lower(), "com.termux")
     return not any(s in fg for s in idle)
 
@@ -294,9 +294,32 @@ def _ghost_pid() -> int | None:
     try:
         pid = int((GHOST_DIR / "ghost.pid").read_text())
         os.kill(pid, 0)
-        return pid
     except (OSError, ValueError):
         return None
+    try:  # a stale pid file whose number now belongs to something else
+        if b"ghost.py" not in Path(f"/proc/{pid}/cmdline").read_bytes():
+            return None
+    except OSError:
+        pass
+    return pid
+
+
+def close_what_the_ghost_left_open() -> None:
+    """The prank may unlock the phone (if the owner allowed it) and locks it again itself. If its
+    process was killed in between, its mark is still there: lock the phone now."""
+    mark = GHOST_DIR / "opened_by_ghost"
+    if not mark.exists() or _ghost_pid():
+        return
+    try:
+        if phone.in_call():
+            return
+        if not phone.screen_state()["locked"] and not phone.lock():
+            return
+        mark.unlink(missing_ok=True)
+        log("the ghost prank had left the phone unlocked: locked it")
+        audit("lock", "ok", "the ghost prank ended without locking the phone; locked it")
+    except (PhoneError, OSError):
+        pass
 
 
 def _stop_ghost() -> None:
@@ -308,7 +331,7 @@ def _stop_ghost() -> None:
     except OSError:
         return
     log("stopped the ghost prank for a book-on")
-    for _ in range(10):
+    for _ in range(30):  # it may be locking the phone again on its way out: let it finish
         time.sleep(0.3)
         if not _ghost_pid():
             break
@@ -2100,6 +2123,7 @@ class _Service:
         sched = load_json(SCHEDULE_FILE, [])
         try:
             if self.link(cfg):
+                close_what_the_ghost_left_open()
                 retry_relock()
                 resume_unlock_if_user_unlocked()
         except Exception as exc:  # a link hiccup must not cost a book-on attempt
@@ -2251,6 +2275,13 @@ def daemon(cfg: dict) -> None:
         audit("service", "failed", "running from a USB shell: it will stop when the cable is unplugged")
     prune_audit()
     keep_watchdog()
+    try:  # the owner's prank trigger (a notification with buttons) is lost on a restart: put it back
+        ghost = Path(__file__).resolve().parents[2] / "ghost-prank" / "scripts" / "ghost.py"
+        if ghost.exists():
+            subprocess.run([sys.executable, str(ghost), "button", "--if-wanted", "--quiet"],
+                           capture_output=True, timeout=40)
+    except (OSError, subprocess.SubprocessError):
+        pass
     watchdog_renewed = time.time()
     me = Path(__file__).resolve()
     sources = [me, me.parents[2] / "phone-control" / "scripts" / "phone.py"]

@@ -58,6 +58,8 @@ def ghost(tmp_path, monkeypatch):
                 sim["front"] = HOME
         else:
             sim["sent"].append((cmd, sim["front"]))
+            if cmd == "input keyevent 3":                    # the one bare HOME: right after its own unlock
+                sim["front"] = HOME
         if sim["after"]:
             sim["after"]()
         return ""
@@ -217,3 +219,280 @@ def test_calculator_taps_only_its_own_six_and_only_while_in_front(ghost):
     with pytest.raises(mod.Stopped):
         mod.fx_calculator(random.Random(1), CALC)
     assert _touches(sim) == []
+
+
+# ---------------------------------------------------------------- triggered, then left lying locked
+KEY_GUARD = re.compile(r"dumpsys window \| grep -q isKeyguardShowing=true && input keyevent (223|224) \|\| echo GHOST_BLOCKED")
+
+
+@pytest.fixture
+def lying_locked(ghost, monkeypatch):
+    """The phone was put down and has locked itself; the fake understands the lock-screen key guard."""
+    mod, sim = ghost
+    sim.update(locked=True, awake=False, unlocks=0, locks=0, keys=[])
+    plain = mod.phone.shell
+
+    def shell(cmd, timeout=30):
+        m = KEY_GUARD.fullmatch(cmd)
+        if m:
+            sim["raw"].append(cmd)
+            if not sim["locked"]:
+                return "GHOST_BLOCKED\n"
+            sim["keys"].append(int(m.group(1)))
+            sim["awake"] = m.group(1) == "224"
+            if sim["after"]:
+                sim["after"]()
+            return ""
+        return plain(cmd, timeout)
+
+    def unlock():
+        sim["unlocks"] += 1
+        sim["locked"], sim["awake"] = False, True
+        sim["front"] = "com.whatsapp/.Conversation"            # what was open before the lock
+        return "unlocked"
+
+    def lock():
+        sim["locks"] += 1
+        sim["locked"], sim["awake"] = True, False
+        return True
+    monkeypatch.setattr(mod.phone, "shell", shell)
+    monkeypatch.setattr(mod.phone, "unlock", unlock)
+    monkeypatch.setattr(mod.phone, "lock", lock)
+    monkeypatch.setattr(mod.phone, "pin_saved", lambda: True)
+    monkeypatch.setattr(mod.phone, "unlock_paused", lambda: False)
+    monkeypatch.setattr(mod.phone, "ensure_connected", lambda: None)
+    monkeypatch.setattr(mod, "ALLOW_UNLOCK_FILE", mod.STATE_DIR / "allow_unlock")
+    monkeypatch.setattr(mod, "OPENED_FILE", mod.STATE_DIR / "opened_by_ghost")
+    monkeypatch.setattr(mod, "BUTTON_FILE", mod.STATE_DIR / "button.json")
+    monkeypatch.setattr(mod, "OPENED_BY_GHOST", False)
+    return mod, sim
+
+
+def _run(mod, minutes=1, delay=300, voice=False, armed_unlocked=True):
+    """armed_unlocked: the prank was armed with the phone open in the owner's hand (what `start` records)."""
+    return mod.run(mod.argparse.Namespace(minutes=minutes, delay=delay, voice=voice, say=None, seed=4,
+                                          may_unlock=armed_unlocked))
+
+
+def test_locked_phone_without_permission_is_never_unlocked(lying_locked):
+    mod, sim = lying_locked
+    assert _run(mod) == 0
+    assert sim["unlocks"] == 0 and sim["locked"] is True                    # still locked at the end
+    assert sim["keys"] and sim["keys"][0] == 224 and set(sim["keys"]) <= {223, 224}   # it lit up by itself
+    assert _touches(sim) == [] and sim["opened"] == []                      # no touch, no app
+    assert {c[0] for c in sim["api"]} <= {"termux-torch", "termux-vibrate", "termux-tts-speak"}
+    assert "ghost gone: finished" in mod.LOG_FILE.read_text()
+
+
+def test_with_permission_it_unlocks_once_does_the_show_and_locks_again(lying_locked):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    assert _run(mod) == 0
+    assert sim["unlocks"] == 1 and sim["locks"] == 1 and sim["locked"] is True
+    assert [c for c, f in sim["sent"] if c.startswith("input swipe")]       # the full show ran
+    assert all(not f.startswith("com.whatsapp") for c, f in sim["sent"] if c.startswith(("input swipe", "input tap")))
+
+
+def test_someone_grabbing_the_unlocked_phone_gets_it_locked(lying_locked):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    count = {"n": 0}
+
+    def friend():
+        count["n"] += 1
+        if count["n"] == 8:
+            sim["front"] = "com.google.android.apps.photos/.Home"           # opens the gallery
+    sim["after"] = friend
+    assert _run(mod, minutes=5) == 0
+    assert "took the phone back" in mod.LOG_FILE.read_text()
+    assert sim["locks"] == 1 and sim["locked"] is True                      # not left open in their hands
+    assert all(not f.startswith("com.google.android.apps.photos") for c, f in _touches(sim))
+
+
+def test_no_unlock_during_a_call_or_near_a_shift_or_when_paused(lying_locked, monkeypatch):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    sim["call"] = True
+    _run(mod)
+    assert sim["unlocks"] == 0 and sim["keys"] == []                        # not even the screen
+    sim["call"] = False
+    soon = (dt.datetime.now() + dt.timedelta(minutes=10)).isoformat(timespec="minutes")
+    mod.INTOUCH_SCHEDULE.write_text(json.dumps([{"start": soon}]))
+    _run(mod)
+    assert sim["unlocks"] == 0 and sim["keys"] == []
+    mod.INTOUCH_SCHEDULE.unlink()
+    monkeypatch.setattr(mod.phone, "unlock_paused", lambda: True)
+    _run(mod)
+    assert sim["unlocks"] == 0 and sim["locked"] is True                    # falls back to the locked show
+
+
+def test_owner_unlocking_during_the_locked_show_ends_it_untouched(lying_locked):
+    mod, sim = lying_locked
+    count = {"n": 0}
+
+    def owner():
+        count["n"] += 1
+        if count["n"] == 3:
+            sim["locked"], sim["awake"] = False, True                        # fingerprint
+    sim["after"] = owner
+    _run(mod, minutes=5)
+    assert "someone took it back" in mod.LOG_FILE.read_text()
+    assert _touches(sim) == [] and sim["locks"] == 0                        # their phone, their screen
+    with pytest.raises(mod.PhoneError):
+        mod.key_if_locked(26)                                               # only wake/darken exist
+
+
+def test_stop_during_the_five_minute_wait_means_nothing_happens(lying_locked):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    mod.STOP_FILE.touch()
+    _run(mod)
+    assert sim["unlocks"] == 0 and sim["keys"] == [] and sim["sent"] == []
+
+
+def test_trigger_button_offers_five_minutes_one_minute_and_stop(lying_locked, monkeypatch):
+    mod, sim = lying_locked
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/bin/" + name)
+    assert mod.main(["button", "--title", "Timer"]) == 0
+    note = next(c for c in sim["api"] if c[0] == "termux-notification")
+    args = dict(zip(note[1::1], note[2::1]))
+    assert args["--title"] == "Timer" and "--ongoing" in note
+    assert "start --delay 300" in args["--button1-action"] and "start --delay 60" in args["--button2-action"]
+    assert args["--priority"] == "high"      # NOT lower: it shares one channel with the book-on alerts
+    assert "may-unlock" not in " ".join(note)                               # a button can never grant that
+    assert args["--button3-action"].endswith("stop --buzz")
+    assert "ghost" not in (args["--title"] + args["--content"]).lower()     # nothing on screen gives it away
+    assert json.loads(mod.BUTTON_FILE.read_text())["title"] == "Timer"
+    sim["api"].clear()
+    mod.BUTTON_FILE.unlink()
+    assert mod.main(["button", "--if-wanted", "--quiet"]) == 0 and sim["api"] == []   # not wanted: not posted
+
+
+def test_allow_unlock_is_the_owners_switch(lying_locked, capsys):
+    mod, _ = lying_locked
+    assert not mod.unlock_allowed()
+    mod.main(["allow-unlock", "on"])
+    assert mod.unlock_allowed() and "locks it again" in capsys.readouterr().out
+    mod.main(["allow-unlock", "off"])
+    assert not mod.unlock_allowed()
+
+
+# ---------------------------------------------------------------- review fixes
+def test_switch_on_but_armed_from_the_lock_screen_never_unlocks(lying_locked):
+    # Anyone can press a notification button on a locked phone. That must never open it.
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    _run(mod, armed_unlocked=False)
+    assert sim["unlocks"] == 0 and sim["locked"] is True
+
+
+def test_start_refuses_on_a_locked_phone_and_during_a_call(lying_locked, monkeypatch, capsys):
+    mod, sim = lying_locked
+    spawned = []
+    monkeypatch.setattr(mod, "_spawn", lambda cmd: (spawned.append(cmd), True)[1])
+    assert mod.main(["start", "--delay", "300", "--buzz"]) == 1 and spawned == []     # locked: arms nothing
+    assert "Unlock the phone first" in capsys.readouterr().out
+    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 3                 # three buzzes = refused
+    sim.update(locked=False, awake=True, call=True)
+    assert mod.main(["start"]) == 1 and spawned == []
+    sim["call"] = False
+    sim["api"].clear()
+    assert mod.main(["start", "--delay", "300", "--buzz"]) == 0
+    assert "--may-unlock" not in spawned[0]                                             # switch is off
+    assert sim["api"].count(("termux-vibrate", "-f", "-d", "60")) == 1                 # one buzz = armed
+    assert ("cmd statusbar collapse", mod_home()) in sim["sent"] and sim["front"] == mod_home()
+    mod.ALLOW_UNLOCK_FILE.touch()
+    spawned.clear()
+    assert mod.main(["start", "--delay", "300"]) == 0 and "--may-unlock" in spawned[0]
+
+
+def mod_home():
+    return HOME
+
+
+def test_start_refuses_when_the_phone_cannot_be_controlled(lying_locked, monkeypatch, capsys):
+    mod, sim = lying_locked
+    monkeypatch.setattr(mod.phone, "ensure_connected", lambda: (_ for _ in ()).throw(mod.PhoneError("adb: device offline")))
+    assert mod.main(["start", "--buzz"]) == 1
+    assert "can't control the phone" in capsys.readouterr().out
+
+
+def test_allow_unlock_lapses_by_itself(lying_locked, monkeypatch):
+    mod, _ = lying_locked
+    mod.main(["allow-unlock", "on"])
+    assert mod.unlock_switch_on()
+    old = mod.time.time() - 13 * 3600
+    mod.os.utime(mod.ALLOW_UNLOCK_FILE, (old, old))
+    assert not mod.unlock_switch_on() and not mod.unlock_allowed()
+
+
+def test_owner_unlocking_just_as_it_wakes_keeps_his_phone(lying_locked, monkeypatch):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+
+    def already():
+        sim["locked"], sim["awake"], sim["front"] = False, True, "com.whatsapp/.Conversation"
+        return "already"                                                    # he unlocked it himself
+    monkeypatch.setattr(mod.phone, "unlock", already)
+    _run(mod)
+    assert "someone took it back" in mod.LOG_FILE.read_text()
+    assert _touches(sim) == [] and sim["locks"] == 0 and sim["front"].startswith("com.whatsapp")
+    assert not mod.OPENED_FILE.exists()
+
+
+def test_pin_typed_but_unlock_errored_still_gets_locked(lying_locked, monkeypatch):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+
+    def typed_then_link_dropped():
+        sim["unlocks"] += 1
+        sim["locked"], sim["awake"] = False, True                            # it did open
+        mod.phone.SECRET_ENTERED = True
+        raise mod.PhoneError("adb: device offline")
+    monkeypatch.setattr(mod.phone, "unlock", typed_then_link_dropped)
+    _run(mod)
+    assert sim["locks"] == 1 and sim["locked"] is True and not mod.OPENED_FILE.exists()
+    monkeypatch.setattr(mod.phone, "SECRET_ENTERED", False)
+
+
+def test_lock_that_does_not_take_is_reported_not_claimed(lying_locked, monkeypatch):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    monkeypatch.setattr(mod.phone, "lock", lambda: False)                    # power key did not register
+    _run(mod)
+    assert "could NOT be confirmed locked" in mod.LOG_FILE.read_text()
+    assert "locked the phone again" not in mod.LOG_FILE.read_text()
+    assert any(c[0] == "termux-notification" and "Check your phone is locked" in c for c in sim["api"])
+    assert mod.OPENED_FILE.exists()                                          # left for the service to close
+
+
+def test_call_during_an_unlocked_show_is_waited_out_then_locked(lying_locked):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    count = {"n": 0, "polls": 0}
+
+    def ring():
+        count["n"] += 1
+        if count["n"] == 8:
+            sim["call"] = True
+    sim["after"] = ring
+    real_in_call = mod.phone.in_call
+
+    def in_call():
+        if sim["call"]:
+            count["polls"] += 1
+            if count["polls"] > 6:
+                sim["call"] = False                                           # the call ends
+        return real_in_call()
+    mod.phone.in_call = in_call
+    _run(mod, minutes=5)
+    assert "a phone call" in mod.LOG_FILE.read_text()
+    assert sim["locks"] == 1 and sim["locked"] is True                      # locked once the call was over
+
+
+def test_home_is_pressed_at_once_after_the_ghosts_unlock(lying_locked):
+    mod, sim = lying_locked
+    mod.ALLOW_UNLOCK_FILE.touch()
+    _run(mod)
+    i = sim["sent"].index(("input keyevent 3", "com.whatsapp/.Conversation"))
+    assert not [c for c, f in sim["sent"][:i] if f.startswith("com.whatsapp")]   # nothing before it in that app

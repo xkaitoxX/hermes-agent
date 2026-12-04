@@ -1,7 +1,7 @@
 ---
 name: ghost-prank
-description: "Harmless prank: the phone 'moves by itself' for a couple of minutes (home pages flick, panel drops, torch flickers, buzzes, spooky message)."
-version: 0.1.0
+description: "Harmless prank: the phone 'moves by itself' a few minutes after the owner secretly arms it (screen lights up, pages flick, torch flickers, buzzes, spooky message)."
+version: 0.2.0
 author: xkaitoxX (custom Hermes fork)
 license: MIT
 platforms: [android]
@@ -13,42 +13,63 @@ metadata:
 
 # Ghost mode (a prank on the owner's own phone)
 
-The owner wants to convince friends the phone is haunted. `ghost.py` makes it act by itself for a
-short time, using the phone-control link (adb over localhost) and Termux:API.
+The owner wants to convince friends the phone is haunted: arm it unseen, put the phone down, and a
+few minutes later it starts acting by itself. `ghost.py` does that, using the phone-control link
+(adb over localhost) and Termux:API.
 
 ```bash
 GHOST="python ~/.hermes/skills/android/ghost-prank/scripts/ghost.py"
-$GHOST start                       # wakes in 20 s, haunts for 2 minutes
-$GHOST start --delay 60 --minutes 3
-$GHOST start --voice               # also whispers out loud
-$GHOST start --say "Hello Sam"     # your own on-screen message
+$GHOST button                      # put the trigger in the notifications (once)
+$GHOST button --off                # take it away again
+$GHOST start --delay 300           # or arm it from here: begins in 5 minutes, lasts 2
+$GHOST start --delay 60 --minutes 3 --voice --say "Hello Sam"
+$GHOST allow-unlock on             # may it unlock a locked phone? (lasts 12 hours) / off
 $GHOST stop                        # stop now
 $GHOST status                      # running? why did it end?
-$GHOST plan                        # print what it would do, without doing it
 ```
 
-## How to use it
+## The discreet way: the trigger button
 
-1. Unlock the phone and leave it on the **home screen**, face up on the table.
-2. Run `start` (or ask Hermes: "start ghost mode in 30 seconds").
-3. Walk away. After the delay the phone starts flicking between home pages, dropping its
-   quick-settings panel, flickering the torch, buzzing, showing a red message and typing 666 on
-   the calculator.
-4. It ends by itself when the time is up.
+`button` puts a permanent notification called **Timer** in the shade, with three buttons:
+**5 min**, **1 min**, **Stop**.
 
-To take the phone back early: **open any app** (nothing more is sent to the phone from that
-moment), or run `stop`.
+1. With the phone unlocked, pull the notification shade down and tap **5 min**.
+   One short buzz = armed. Three quick buzzes = refused (locked phone, a call, a shift soon, one
+   already running, or the phone cannot be controlled). Two buzzes = stopped.
+2. The phone goes to its home screen by itself. Put it down (it may lock) and walk away.
+3. Five minutes later the screen lights up by itself and the show starts; it ends after 3 minutes.
+
+## What happens when the delay ends
+
+- **Phone still unlocked on its home screen:** the full show -- home pages flick, the quick-settings
+  panel drops, torch flickers, buzzing, a red message, 666 typed on the calculator.
+- **Phone locked, `allow-unlock` off (the default):** it stays locked. The screen lights up and
+  blinks by itself, the torch flickers, it buzzes and (with `--voice`) whispers.
+- **Phone locked, `allow-unlock on`:** it unlocks itself with the owner's saved PIN (typed by
+  phone-control's own unlock, never shown or logged), does the full show, and **locks itself
+  again** at the end -- also the moment someone opens an app, so an unlocked phone is never left
+  in other hands.
+
+`allow-unlock on` switches itself off after 12 hours. It only counts if the prank was armed while
+the phone was unlocked: a press on the lock screen by someone else never opens the phone. Tell the
+owner plainly what it means before switching it on for them: the phone will open itself, in front
+of other people, without anyone touching it.
 
 ## Limits (built in; do not work around them)
 
 - It never types text. The only taps are the calculator's own "6" key.
 - Every touch is sent together with a check, on the phone, that the home screen (or the calculator
   it opened) is still in front. The instant someone opens an app, nothing reaches that app.
-- It never shows private content: quick settings, not notifications; never the recent apps.
-- It never unlocks the phone: a locked phone ends the prank.
+- It never shows private content on purpose: quick settings, not notifications; never the recent
+  apps. (After its own unlock the app that was open before the lock can flash for a moment before
+  the home screen appears -- which is why arming sends the phone to the home screen first.)
 - It does not start, and stops, during a phone call or within 30 minutes of a saved work shift.
   A book-on by the intouch service ends it; routine shift reads wait for it.
-- At most 10 minutes per run, and at most 10 minutes of delay before it begins.
+- At most 10 minutes per run, and at most 10 minutes of delay.
+- The trigger notification is posted at priority "high" on purpose: Termux:API has one channel for
+  all notifications and Android never lets an app raise a channel's importance again -- a quiet
+  trigger would silence the intouch service's "NOT booked on" alerts. Do not change that.
+- If the prank's process dies while the phone is open, the intouch service locks the phone.
 - It is for the owner's own phone and a harmless laugh. Do not use it on someone who is genuinely
   frightened, and do not add effects that open messages, the dialler, photos or anything private.
   New effects must go through `touch()` and keep `tests/skills/test_ghost_prank.py` passing.

@@ -885,8 +885,11 @@ def test_a_running_ghost_prank_makes_reads_wait_and_a_book_on_ends_it(intouch, e
     monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
     monkeypatch.setattr(intouch.phone, "foreground", lambda: "com.zte.mifavor.launcher/.Launcher")
     assert intouch.user_is_busy(intouch.DEFAULTS) is False
-    (ghost / "ghost.pid").write_text(str(intouch.os.getpid()))                         # "a ghost is running"
+    monkeypatch.setattr(intouch, "_ghost_pid", lambda: 4242)                            # "a ghost is running"
     assert intouch.user_is_busy(intouch.DEFAULTS) is True
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": False, "locked": True})
+    assert intouch.user_is_busy(intouch.DEFAULTS) is True                               # also while it lies locked
+    (ghost / "ghost.pid").write_text("4242")
     intouch._stop_ghost()
     assert (ghost / "stop").exists()
 
@@ -912,3 +915,21 @@ def test_only_a_credential_page_is_left_with_back(intouch, env, monkeypatch):
     with pytest.raises(intouch.PhoneError):
         intouch.open_intouch(intouch.DEFAULTS)
     assert _back_presses(env) == []                                                    # HOME, never BACK, there
+
+
+def test_phone_left_open_by_a_killed_ghost_is_locked_by_the_service(intouch, env, monkeypatch, tmp_path):
+    ghost = tmp_path / "ghost-prank"
+    ghost.mkdir()
+    monkeypatch.setattr(intouch, "GHOST_DIR", ghost)
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    intouch.close_what_the_ghost_left_open()
+    assert locked == []                                                                  # no mark: nothing to do
+    (ghost / "opened_by_ghost").write_text("2026-12-04T21:00:00")
+    monkeypatch.setattr(intouch, "_ghost_pid", lambda: 4242)
+    intouch.close_what_the_ghost_left_open()
+    assert locked == []                                                                  # ghost still running: its job
+    monkeypatch.setattr(intouch, "_ghost_pid", lambda: None)
+    intouch.close_what_the_ghost_left_open()
+    assert locked == [1] and not (ghost / "opened_by_ghost").exists()
