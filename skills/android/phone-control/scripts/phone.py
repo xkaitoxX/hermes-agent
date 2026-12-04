@@ -79,12 +79,14 @@ def adb(*args: str, timeout: float = 30, check: bool = True, serial: bool = True
     except subprocess.TimeoutExpired as exc:
         raise PhoneError(f"adb timed out: {_shown(args)}") from exc
     if check and proc.returncode != 0:
-        msg = (proc.stderr or proc.stdout).strip()
+        msg = proc.stderr.strip()
+        if not msg and re.search(r"error|adb:|offline|closed", proc.stdout, re.IGNORECASE):
+            msg = proc.stdout.strip()  # (ordinary command output is not an error message)
         if "input text" in " ".join(args) or "motionevent" in " ".join(args):
             msg = ""  # the shell may echo the command line: never pass typed text on
         if "device" in msg and ("not found" in msg or "offline" in msg or "unauthorized" in msg):
             msg += "\nThe adb link to this phone is down. Run: phone.py connect  (see SKILL.md 'Setup')"
-        raise PhoneError(msg or f"adb {_shown(args)} failed")
+        raise PhoneError(msg or f"adb {_shown(args)} failed (exit {proc.returncode})")
     return proc.stdout
 
 
@@ -133,13 +135,21 @@ def count_colour(img: tuple[int, int, bytes], box: tuple[int, int, int, int], rg
 
 
 def connect() -> str:
-    out = adb("connect", SERIAL, serial=False, check=False, timeout=15)
-    devices = adb("devices", serial=False, check=False)
-    line = next((l for l in devices.splitlines() if l.startswith(SERIAL)), "")
-    if line.endswith("device"):
-        return f"connected to {SERIAL}"
-    if "unauthorized" in line:
-        raise PhoneError("Phone shows 'Allow USB debugging?' -- tap 'Always allow' then 'Allow', and retry.")
+    out = ""
+    for _round in range(2):
+        out = adb("connect", SERIAL, serial=False, check=False, timeout=15)
+        for _ in range(6):  # "offline" / "authorizing" for a moment after adbd restarts
+            devices = adb("devices", serial=False, check=False)
+            line = next((l for l in devices.splitlines() if l.startswith(SERIAL)), "")
+            if line.endswith("device"):
+                return f"connected to {SERIAL}"
+            if "unauthorized" in line:
+                raise PhoneError("Phone shows 'Allow USB debugging?' -- tap 'Always allow' then 'Allow', and retry.")
+            if not line:
+                break
+            time.sleep(0.5)
+        adb("disconnect", SERIAL, serial=False, check=False)  # a stale transport: start over
+        time.sleep(0.5)
     raise PhoneError(
         f"Could not connect to {SERIAL} ({out.strip()}).\n"
         "adb over localhost is off (it resets on every reboot). Re-enable it: see SKILL.md 'Setup'."
@@ -313,6 +323,9 @@ def in_call() -> bool:
     return any(v != "0" for v in re.findall(r"mCallState=(\d+)", out))
 
 
+SECRET_ENTERED = False  # True from the moment unlock() types the PIN / draws the pattern
+
+
 def lockscreen_in_front() -> bool:
     """The focused window is SystemUI's lock screen / bouncer (shown as NotificationShade)."""
     out = shell("dumpsys window | grep -m 1 mCurrentFocus")
@@ -403,6 +416,8 @@ def unlock() -> str:
     never printed or logged. Agents must not call this to get into the phone on their own: it is for
     the user's own scheduled automations.
     """
+    global SECRET_ENTERED
+    SECRET_ENTERED = False
     state = screen_state()
     if not state["awake"]:
         shell("input keyevent 224")
@@ -438,9 +453,11 @@ def unlock() -> str:
             shell("input keyevent 224")
             time.sleep(0.8)
         if step:
-            if not lockscreen_in_front():  # an alarm or call screen: a swipe there could dismiss it
-                raise PhoneError("Another app is showing over the lock screen (alarm? call?); "
-                                 "nothing was entered.")
+            if step.startswith("input swipe") and not lockscreen_in_front():
+                # Something sits over the lock screen: this phone's charging animation, an alarm, the
+                # call screen of any app. A swipe there could answer or dismiss it -- so never swipe;
+                # just ask Android for the PIN pad once more (that needs no touch).
+                step = "wm dismiss-keyguard"
             shell(step)
             time.sleep(1.3)
         if not screen_state()["locked"]:
@@ -458,21 +475,38 @@ def unlock() -> str:
     if (kind == "pattern") != (pattern is not None):
         raise PhoneError(f"The lock screen asks for a {kind}, but the saved secret is a "
                          f"{'pattern' if pattern else 'PIN/password'}. Nothing was entered.")
+    if not in_call() and not lockscreen_in_front():
+        # Something took the front again after the PIN pad came up -- on this phone the charging
+        # animation does that. Ask Android for the pad once more, then check again.
+        shell("wm dismiss-keyguard")
+        time.sleep(1.2)
     if in_call() or not lockscreen_in_front():
         # A call (or any app) came to the front while the bouncer was opening -- never type into it.
         raise PhoneError("Something other than the lock screen is in front (call?); nothing was entered.")
+    SECRET_ENTERED = True
     if kind == "pattern":
         _draw_pattern(pattern, pattern_bounds)
     else:
-        shell("input text " + shlex.quote(secret))
+        # The last look and the typing are ONE command on the phone: the PIN is typed only if, at
+        # that very moment, the lock screen is the focused window and no call is ringing or active.
+        # (Two separate adb calls left about a second in which a fingerprint unlock or a call
+        # could put another window under the digits.)
+        out = shell("if dumpsys window | grep -m 1 mCurrentFocus | grep -q -E 'NotificationShade|Keyguard|Bouncer'"
+                    " && ! dumpsys telephony.registry | grep -q 'mCallState=[12]'; then input text "
+                    + shlex.quote(secret) + "; else echo NOT_LOCKSCREEN; fi")
+        if "NOT_LOCKSCREEN" in out:
+            SECRET_ENTERED = False
+            raise PhoneError("The lock screen was no longer in front at the last moment; nothing was entered.")
         time.sleep(0.6)
         if not screen_state()["locked"]:
+            _clear_misses()
             return "unlocked"  # the phone accepted the PIN by itself: ENTER would land on the app behind
         shell("input keyevent 66")
     wrong_seen = False
     for i in range(8):
         time.sleep(0.6)
         if not screen_state()["locked"]:
+            _clear_misses()
             return "unlocked"
         if i == 1:  # a "Wrong PIN" message can be gone again within seconds: look early as well
             try:
@@ -487,13 +521,42 @@ def unlock() -> str:
         shown = " ".join(n["text"] + " " + n["desc"] for n in dump_screen()).lower()
     except PhoneError:
         shown = ""
-    shell("input keyevent 4")
+    if lockscreen_in_front():
+        shell("input keyevent 4")  # close the PIN pad (never BACK into anything else)
     if wrong_seen or any(w in shown for w in ("wrong", "incorrect", "try again in", "attempts")):
         pause_unlock()
         raise PhoneError("The phone said the saved PIN is wrong. Automatic unlock is paused (to avoid "
                          "Android's lockout) until you next unlock the phone by hand.")
+    # No verdict could be read. Once that is harmless (touches blocked in a pocket); but if the saved
+    # PIN is simply out of date and its "wrong PIN" message cannot be seen, every retry is a wrong
+    # attempt. So: twice in a row without an unlock in between = stop until the owner unlocks.
+    misses = _misses() + 1
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        (STATE_DIR / "unlock_misses").write_text(str(misses))
+    except OSError:
+        pass
+    if misses >= 2:
+        pause_unlock()
+        raise PhoneError("The saved PIN was entered twice without the phone unlocking. Automatic unlock is "
+                         "paused until you next unlock the phone by hand (if you changed your PIN: "
+                         "phone.py set-unlock-pin).")
     raise PhoneError("The phone did not unlock, but no wrong-PIN message was shown (touches blocked? "
                      "phone in a pocket?). Will try again later.")
+
+
+def _misses() -> int:
+    try:
+        return int((STATE_DIR / "unlock_misses").read_text().strip() or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _clear_misses() -> None:
+    try:
+        (STATE_DIR / "unlock_misses").unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def unlock_paused() -> bool:
@@ -507,6 +570,7 @@ def pause_unlock() -> None:
 
 def resume_unlock() -> None:
     UNLOCK_BLOCK_FILE.unlink(missing_ok=True)
+    _clear_misses()
 
 
 def lock() -> bool:

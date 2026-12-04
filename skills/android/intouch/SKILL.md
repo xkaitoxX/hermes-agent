@@ -44,6 +44,15 @@ the user. If the window closes without a book-on it notifies them to do it by ha
   answers "You can only book on when you are on site" (TRY AGAIN / CANCEL) even at the site; the
   service taps TRY AGAIN up to `gps_tries` (3) times per attempt, then reports `no_gps` and tries
   again a minute later until the window closes.
+- After a phone RESTART the service cannot control the phone (adb over localhost is off) and only
+  notifies. To switch it back on: plug into the PC (`adb tcpip 5555`), or turn on Settings >
+  Developer options > Wireless debugging while on Wi-Fi (the service then reconnects by itself).
+- One read never deletes a saved shift: a shift InTouch stops showing is marked missing and dropped
+  only after three separate reads over half a day; a read that loses most shifts at once is not
+  believed for a day and a half. The Calendar walk either accounts for every day or fails.
+- Unlock works while charging (this phone shows a charging animation over the lock screen); it never
+  swipes when anything but the lock screen is in front, and types the PIN only in the same command
+  that confirms the lock screen is the focused window.
 - NEVER press Android BACK inside InTouch: it closes the app and the next start needs the password
   again. Leave pages with InTouch's own NO / CANCEL, or HOME (which keeps the session).
 - The "On Site" screen is the first tab while a shift runs. Nothing on it is ever tapped (it has an

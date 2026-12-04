@@ -63,8 +63,29 @@ def test_merge_keeps_manual_and_replaces_parsed(intouch, tmp_path, monkeypatch):
     intouch.save_json(intouch.SCHEDULE_FILE, [manual, stale])
     fresh = {"start": (future + dt.timedelta(days=1)).isoformat(timespec="minutes"), "end": None,
              "raw": "", "source": "parsed"}
-    merged = intouch.merge_schedule([fresh], replace_source=True)
+    # One read without the saved shift does not delete it (2 Dec 2026: one bad read wiped 14 shifts).
+    t0 = dt.datetime.now()
+    merged = intouch.merge_schedule([fresh], replace_source=True, now=t0)
+    assert [s["start"] for s in merged] == [manual["start"], stale["start"], fresh["start"]]
+    assert merged[1]["missing"] == 1 and "missing" not in merged[0]
+    # Seen again: the mark is cleared.
+    merged = intouch.merge_schedule([fresh, stale], replace_source=True, now=t0 + dt.timedelta(hours=1))
+    assert "missing" not in merged[1]
+    # A read retried within minutes is one observation, not three.
+    for minutes in (120, 130, 150):
+        merged = intouch.merge_schedule([fresh], replace_source=True, now=t0 + dt.timedelta(minutes=minutes))
+    assert merged[1]["start"] == stale["start"] and merged[1]["missing"] == 1
+    # Three separate reads, hours apart, but within half a day: still kept.
+    for h in (6, 10):
+        merged = intouch.merge_schedule([fresh], replace_source=True, now=t0 + dt.timedelta(hours=h))
+    assert merged[1]["start"] == stale["start"] and merged[1]["missing"] == 3
+    # Still missing more than 12 hours after it first went missing: now it is dropped.
+    merged = intouch.merge_schedule([fresh], replace_source=True, now=t0 + dt.timedelta(hours=15))
     assert [s["start"] for s in merged] == [manual["start"], fresh["start"]]
+    # A shift seen again gets its fresh details (the manager shortened it): same start, new end.
+    shorter = dict(fresh, end=(future + dt.timedelta(days=1, hours=6)).isoformat(timespec="minutes"))
+    merged = intouch.merge_schedule([shorter], replace_source=True, now=t0 + dt.timedelta(hours=16))
+    assert merged[1]["end"] == shorter["end"]
 
 
 def test_labels_hit_matches_whole_words_only(intouch):
@@ -643,6 +664,7 @@ def test_calendar_reads_each_purple_day_with_its_date(intouch, service, monkeypa
     monkeypatch.setattr(intouch, "screen", screen)
     monkeypatch.setattr(intouch.phone, "tap_xy", tap)
     monkeypatch.setattr(intouch.phone, "screencap_rgba", lambda: weeks[min(state["week"], 1)][1])
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": True, "locked": False})
     monkeypatch.setattr(intouch.time, "sleep", lambda s: None)
     monkeypatch.setattr(intouch.dt, "date", type("D", (dt.date,), {"today": classmethod(lambda c: mon)}))
     got = intouch.read_calendar_shifts(intouch.DEFAULTS, weeks=2)

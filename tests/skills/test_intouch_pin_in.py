@@ -605,7 +605,8 @@ def test_login_message_does_not_give_the_password_length(intouch, env, monkeypat
     monkeypatch.setattr(intouch.phone, "tap_xy", form.tap)
     with pytest.raises(intouch.PhoneError) as err:
         intouch.login(intouch.DEFAULTS, form.screen())
-    assert str(len(SECRET)) not in str(err.value) + intouch.AUDIT_FILE.read_text()
+    details = str(err.value) + ' '.join(r['detail'] for r in intouch.read_audit(1))
+    assert str(len(SECRET)) not in details and 'characters' not in details   # (not the timestamp: it is December)
 
 
 def test_wait_before_retry_counts_from_the_end_of_an_attempt(intouch, env, svc, monkeypatch):
@@ -629,3 +630,285 @@ def test_other_shift_on_site_is_reported_and_not_marked_booked(intouch, env, svc
     svc.handle_shift(shift, intouch.DEFAULTS, dt.datetime(2026, 11, 24, 13, 45))
     assert svc.state["shifts"][shift["start"]]["status"] == "pending"
     assert "InTouch still shows an earlier shift" in env["sent"]
+
+
+# ---------------------------------------------------------------- 4 Dec 2026: what broke after a good week
+def _sched(intouch, *starts):
+    intouch.save_json(intouch.SCHEDULE_FILE, [{"start": x, "end": None, "raw": "", "source": "parsed"} for x in starts])
+
+
+def _future(days):
+    return (dt.datetime.now() + dt.timedelta(days=days)).replace(hour=7, minute=0).isoformat(timespec="minutes")
+
+
+def test_a_read_that_shows_no_shifts_at_all_deletes_nothing(intouch, env, monkeypatch):
+    saved = [_future(d) for d in (1, 2, 3, 4)]
+    _sched(intouch, *saved)
+    monkeypatch.setattr(intouch, "read_shift_list", lambda cfg, pages=1: (["TODAY", "COMPLETED"], LIST()))
+    monkeypatch.setattr(intouch, "read_calendar_shifts", lambda cfg: [])     # "nothing" -- as on 2 Dec
+    cfg = dict(intouch.DEFAULTS, use_ai_for_schedule=False)
+    for _ in range(5):                                       # however often it happens
+        intouch.refresh_schedule(cfg)
+    kept = intouch.load_json(intouch.SCHEDULE_FILE, [])
+    assert [x["start"] for x in kept] == saved and not any("missing" in x for x in kept)
+    assert "Shift removed" not in env["sent"]
+    assert any("not believed" in r["detail"] for r in intouch.read_audit(1))
+
+
+def test_one_shift_missing_from_a_read_is_kept_and_said_once(intouch, env, monkeypatch):
+    saved = [_future(d) for d in (1, 2, 3, 4)]
+    _sched(intouch, *saved)
+    still = [{"start": x, "end": None, "raw": "", "source": "parsed"} for x in saved[1:]]
+    monkeypatch.setattr(intouch, "read_shift_list", lambda cfg, pages=1: (["TODAY"], LIST()))
+    monkeypatch.setattr(intouch, "read_calendar_shifts", lambda cfg: list(still))
+    cfg = dict(intouch.DEFAULTS, use_ai_for_schedule=False)
+    intouch.refresh_schedule(cfg)
+    intouch.refresh_schedule(cfg)                            # a second read minutes later is not news
+    kept = intouch.load_json(intouch.SCHEDULE_FILE, [])
+    assert kept[0]["start"] == saved[0] and kept[0]["missing"] == 1
+    assert "Shift removed" not in env["sent"]
+    notes = [r for r in intouch.read_audit(1) if r["action"] == "shift" and "not shown in this read" in r["detail"]]
+    assert len(notes) == 1
+
+
+def _cell(day, x):
+    return {"text": "", "desc": f"{day:%A %d %B %Y}", "cls": "LayoutViewGroupExt", "pkg": PKG, "clickable": False,
+            "password": False, "bounds": [x, 731, x + 170, 933], "center": [x + 85, 832], "id": ""}
+
+
+def test_calendar_with_the_screen_off_is_a_failed_read_not_an_empty_one(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch, "open_tab", lambda cfg, i: [])
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": False, "locked": True})
+    env["screens"] = [[]]
+    with pytest.raises(intouch.PhoneError, match="screen went off"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def test_calendar_while_offline_is_a_failed_read(intouch, env, monkeypatch):
+    today = dt.date.today()
+    week = [_cell(today + dt.timedelta(days=i), 1 + 174 * i) for i in range(7)]
+    monkeypatch.setattr(intouch, "open_tab", lambda cfg, i: [])
+    env["screens"] = [week + [_n("Offline", (0, 445, 1216, 500))]]
+    with pytest.raises(intouch.PhoneError, match="offline"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def _calendar(intouch, monkeypatch, first_week, shown_week=None, month=False, today_tap=True):
+    """A fake Calendar tab in week view (7 cells). The arrow moves a week on; "Today" jumps back."""
+    state = {"week": first_week, "taps": []}
+    today = dt.date.today()
+
+    def screen():
+        base = today + dt.timedelta(weeks=state["week"] if shown_week is None else shown_week)
+        days = 35 if month else 7
+        cells = [_cell(base + dt.timedelta(days=i), 1 + 174 * (i % 7)) for i in range(days)]
+        arrow = dict(_cell(base, 147), desc="Go forward to the next month", bounds=[147, 484, 260, 588], center=[203, 536])
+        tod = dict(_cell(base, 1070), desc="Today", bounds=[1070, 491, 1184, 582], center=[1127, 536])
+        return cells + [arrow, tod]
+
+    def tap(x, y):
+        state["taps"].append((x, y))
+        if (x, y) == (203, 536):
+            state["week"] += 1
+        elif (x, y) == (1127, 536) and today_tap:
+            state["week"] = 0
+    monkeypatch.setattr(intouch, "open_tab", lambda cfg, i: screen())
+    monkeypatch.setattr(intouch, "screen", screen)
+    monkeypatch.setattr(intouch.phone, "tap_xy", tap)
+    monkeypatch.setattr(intouch.phone, "screencap_rgba", lambda: (1216, 2688, b""))
+    monkeypatch.setattr(intouch, "_has_shift_dot", lambda img, cell, rgb=None: False)
+    return state
+
+
+def test_calendar_walk_covers_every_day_of_the_range(intouch, env, monkeypatch):
+    state = _calendar(intouch, monkeypatch, first_week=0)
+    assert intouch.read_calendar_shifts(intouch.DEFAULTS) == []          # no shifts: a real, complete answer
+    assert state["week"] == 2                                             # three weeks looked at
+
+
+def test_calendar_left_weeks_ahead_and_today_not_reachable_is_a_failed_read(intouch, env, monkeypatch):
+    _calendar(intouch, monkeypatch, first_week=4, today_tap=False)        # as the last read left it
+    with pytest.raises(intouch.PhoneError, match="not showing today"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def test_calendar_that_does_not_turn_the_page_is_a_failed_read(intouch, env, monkeypatch):
+    _calendar(intouch, monkeypatch, first_week=0, shown_week=0)           # taps ignored: same week again
+    with pytest.raises(intouch.PhoneError, match="did not move on"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def test_calendar_stuck_in_month_view_is_a_failed_read(intouch, env, monkeypatch):
+    _calendar(intouch, monkeypatch, first_week=0, month=True)
+    with pytest.raises(intouch.PhoneError, match="week view"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def test_screen_going_dark_mid_walk_is_a_failed_read(intouch, env, monkeypatch):
+    _calendar(intouch, monkeypatch, first_week=0)
+    looks = {"n": 0}
+
+    def state():
+        looks["n"] += 1
+        return {"awake": looks["n"] < 2, "locked": False}                 # dark from the second week on
+    monkeypatch.setattr(intouch.phone, "screen_state", state)
+    with pytest.raises(intouch.PhoneError, match="screen went off"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def test_calendar_that_cannot_be_paged_is_a_failed_read(intouch, env, monkeypatch):
+    today = dt.date.today()
+    week = [_cell(today + dt.timedelta(days=i), 1 + 174 * i) for i in range(7)]   # no "next" arrow
+    monkeypatch.setattr(intouch, "open_tab", lambda cfg, i: [])
+    monkeypatch.setattr(intouch.phone, "screencap_rgba", lambda: (1216, 2688, b""))
+    monkeypatch.setattr(intouch, "_has_shift_dot", lambda img, cell, rgb=None: False)
+    env["screens"] = [week]
+    with pytest.raises(intouch.PhoneError, match="stopped early"):
+        intouch.read_calendar_shifts(intouch.DEFAULTS)
+
+
+def test_another_apps_screen_is_named_but_never_quoted(intouch, env):
+    gpm = [_n("Signed in as Some Person a@b.c", (0, 300, 1216, 380), pkg="com.google.android.gms"),
+           _n("facebook.com", (0, 500, 1216, 580), pkg="com.google.android.gms")]
+    said = intouch._say(gpm)
+    assert "Some Person" not in said and "facebook" not in said and "com.google.android.gms" in said
+
+
+def test_another_apps_page_over_intouch_is_left_with_back(intouch, env, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(intouch.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+    gpm = [_n("Google Password Manager", (0, 300, 1216, 380), pkg="com.google.android.gms")]
+    state = {"front": "com.google.android.gms"}
+
+    def shell(cmd, timeout=30):
+        env["shell"].append(cmd)
+        if cmd.strip() == "input keyevent 4":
+            state["front"] = PKG                              # BACK closed the other app's page
+        return ""
+    monkeypatch.setattr(intouch.phone, "shell", shell)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: state["front"] + "/.X")
+    monkeypatch.setattr(intouch, "screen", lambda: gpm if state["front"] != PKG else LIST())
+    assert intouch._on_main_tabs(intouch.open_intouch(intouch.DEFAULTS))
+    assert len(_back_presses(env)) == 1
+
+
+def test_link_dropping_during_unlock_is_retried_once(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": True, "locked": True})
+    monkeypatch.setattr(intouch.phone, "pin_saved", lambda: True)
+    monkeypatch.setattr(intouch.phone, "unlock_paused", lambda: False)
+    monkeypatch.setattr(intouch.phone, "connect", lambda: "connected")
+    monkeypatch.setattr(intouch.phone, "SECRET_ENTERED", False)
+    calls = []
+
+    def unlock():
+        calls.append(1)
+        if len(calls) == 1:
+            raise intouch.PhoneError("adb: device offline")
+        return "unlocked"
+    monkeypatch.setattr(intouch.phone, "unlock", unlock)
+    assert intouch.ensure_awake_unlocked() == "ok" and len(calls) == 2
+    assert not [r for r in intouch.read_audit(1) if r["action"] == "unlock" and r["result"] == "failed"]
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", False)
+
+
+def test_link_dropping_after_the_pin_was_typed_is_never_retried(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": True, "locked": True})
+    monkeypatch.setattr(intouch.phone, "pin_saved", lambda: True)
+    monkeypatch.setattr(intouch.phone, "unlock_paused", lambda: False)
+    monkeypatch.setattr(intouch.phone, "SECRET_ENTERED", True)
+    calls = []
+
+    def unlock():
+        calls.append(1)
+        raise intouch.PhoneError("error: closed")
+    monkeypatch.setattr(intouch.phone, "unlock", unlock)
+    assert intouch.ensure_awake_unlocked() == "locked" and len(calls) == 1
+    assert intouch._UNLOCKED_BY_US is True                   # the phone may be open: lock it afterwards
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", False)
+
+
+def test_failed_relock_is_done_on_the_next_tick(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (_ for _ in ()).throw(intouch.PhoneError("error: closed")))
+    intouch.relock_if_we_unlocked()
+    assert intouch._RELOCK_PENDING_SINCE > 0
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    intouch.retry_relock()
+    assert locked == [1] and intouch._RELOCK_PENDING_SINCE == 0.0
+
+
+def test_most_shifts_missing_at_once_is_doubted_then_believed_after_a_day_and_a_half(intouch, env, monkeypatch):
+    # The 2 Dec wipe in its slower form: the Shift List still shows tomorrow, the Calendar walk
+    # comes back empty. 13 of 14 "gone" is not believed -- until it has stayed so for 36 hours.
+    saved = [_future(d) for d in range(1, 15)]
+    _sched(intouch, *saved)
+    tomorrow = [{"start": saved[0], "end": None, "raw": "", "source": "parsed"}]
+    monkeypatch.setattr(intouch, "read_shift_list", lambda cfg, pages=1: (["TODAY"], LIST()))
+    monkeypatch.setattr(intouch, "read_calendar_shifts", lambda cfg: list(tomorrow))
+    cfg = dict(intouch.DEFAULTS, use_ai_for_schedule=False)
+    real = dt.datetime
+    clock = {"now": real.now()}
+    monkeypatch.setattr(intouch.dt, "datetime", type("T", (real,), {"now": classmethod(lambda c, tz=None: clock["now"])}))
+    for hours in (0, 6, 12, 24, 30):
+        clock["now"] = real.now() + dt.timedelta(hours=hours)
+        intouch.refresh_schedule(cfg)
+        kept = intouch.load_json(intouch.SCHEDULE_FILE, [])
+        assert len(kept) == 14 and not any("missing" in x for x in kept), hours
+    assert env["sent"].count("InTouch shows fewer shifts than I have saved") == 1     # told once
+    assert "Shift removed" not in env["sent"]
+    clock["now"] = real.now() + dt.timedelta(hours=37)
+    intouch.refresh_schedule(cfg)                                                      # now it counts
+    assert all(x.get("missing") == 1 for x in intouch.load_json(intouch.SCHEDULE_FILE, [])[1:])
+
+
+def test_calendar_blind_to_a_shift_the_list_shows_is_not_trusted(intouch, env, monkeypatch):
+    saved = [_future(d) for d in (1, 2, 3)]
+    _sched(intouch, *saved)
+    tomorrow = dt.datetime.fromisoformat(saved[0])
+    texts = [f"{tomorrow:%A %d %B %Y}", "Site", f"{tomorrow:%a} 07:00 - 19:00", "12 hr"]
+    monkeypatch.setattr(intouch, "read_shift_list", lambda cfg, pages=1: (texts, LIST()))
+    monkeypatch.setattr(intouch, "read_calendar_shifts", lambda cfg: [])               # saw no dot for tomorrow
+    intouch.refresh_schedule(dict(intouch.DEFAULTS, use_ai_for_schedule=False))
+    kept = intouch.load_json(intouch.SCHEDULE_FILE, [])
+    assert [x["start"] for x in kept] == saved and not any("missing" in x for x in kept)
+    assert any("calendar part" in r["detail"] for r in intouch.read_audit(1))
+
+
+def test_a_running_ghost_prank_makes_reads_wait_and_a_book_on_ends_it(intouch, env, monkeypatch, tmp_path):
+    ghost = tmp_path / "ghost-prank"
+    ghost.mkdir()
+    monkeypatch.setattr(intouch, "GHOST_DIR", ghost)
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: "com.zte.mifavor.launcher/.Launcher")
+    assert intouch.user_is_busy(intouch.DEFAULTS) is False
+    (ghost / "ghost.pid").write_text(str(intouch.os.getpid()))                         # "a ghost is running"
+    assert intouch.user_is_busy(intouch.DEFAULTS) is True
+    intouch._stop_ghost()
+    assert (ghost / "stop").exists()
+
+
+def test_relock_is_not_forced_on_an_owner_who_picked_the_phone_up(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch, "_RELOCK_PENDING_SINCE", intouch.time.time() - 30)
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: "com.whatsapp/.Main")     # in use
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    intouch.retry_relock()
+    assert locked == [] and intouch._RELOCK_PENDING_SINCE == 0.0
+    assert "Check your phone is locked" in env["sent"]
+
+
+def test_only_a_credential_page_is_left_with_back(intouch, env, monkeypatch):
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(intouch.time, "sleep", lambda s: clock.__setitem__("t", clock["t"] + s))
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: "com.whatsapp/.Main")
+    env["screens"] = [[_n("Chat", (0, 300, 1216, 380), pkg="com.whatsapp")]]
+    with pytest.raises(intouch.PhoneError):
+        intouch.open_intouch(intouch.DEFAULTS)
+    assert _back_presses(env) == []                                                    # HOME, never BACK, there

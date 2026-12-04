@@ -231,7 +231,13 @@ def _texts(elems: list[dict]) -> list[str]:
 def _say(elems: list[dict], limit: int = 200) -> str:
     """Screen text for a log/audit/notification line. Whatever is typed in an input box (email,
     password -- even a half-typed one the scrubber could not match) is left out."""
-    return _scrub(" | ".join(_texts([e for e in elems if "EditText" not in e.get("cls", "")])))[:limit]
+    pkg = config()["package"]
+    own = [e for e in elems if e.get("pkg", pkg) in (pkg, "") and "EditText" not in e.get("cls", "")]
+    other = sorted({e["pkg"] for e in elems if e.get("pkg") and e["pkg"] != pkg})
+    text = _scrub(" | ".join(_texts(own)))[:limit]
+    if other:  # e.g. Google Password Manager listing the owner's accounts: say which app, nothing more
+        text = (text + " " if text else "") + "[another app's screen: " + ", ".join(other)[:80] + "]"
+    return text
 
 
 def _area(e: dict) -> int:
@@ -275,11 +281,67 @@ def user_is_busy(cfg: dict) -> bool:
         fg = phone.foreground().lower()
     except PhoneError:
         return False
+    if _ghost_pid():
+        return True  # the owner's "ghost" prank is running: a routine read can wait
     idle = ("launcher", "systemui", cfg["package"].lower(), "com.termux")
     return not any(s in fg for s in idle)
 
 
+GHOST_DIR = STATE_DIR.parent / "ghost-prank"
+
+
+def _ghost_pid() -> int | None:
+    try:
+        pid = int((GHOST_DIR / "ghost.pid").read_text())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def _stop_ghost() -> None:
+    """A book-on needs the phone now: end the prank (it stops within a fraction of a second)."""
+    if not _ghost_pid():
+        return
+    try:
+        (GHOST_DIR / "stop").touch()
+    except OSError:
+        return
+    log("stopped the ghost prank for a book-on")
+    for _ in range(10):
+        time.sleep(0.3)
+        if not _ghost_pid():
+            break
+
+
+def _link_trouble(msg: str) -> bool:
+    low = (msg or "").lower()
+    return any(w in low for w in ("device offline", "still authorizing", "error: closed", "' not found",
+                                  "no devices/emulators", "adb timed out", "connection reset"))
+
+
 def ensure_awake_unlocked() -> str:
+    """'ok' | 'locked' | 'in_call'. The link to the phone drops for a few seconds whenever adbd
+    restarts (charger plugged in or out): reconnect and try once more -- unless the PIN had already
+    been typed, which is never repeated."""
+    phone.SECRET_ENTERED = False  # (it would otherwise still say "typed" from the last job)
+    try:
+        return _ensure_awake_unlocked_once()
+    except PhoneError as exc:
+        if not _link_trouble(str(exc)) or getattr(phone, "SECRET_ENTERED", False):
+            raise
+        log(f"link to the phone dropped ({(str(exc).splitlines() or [''])[0][:60]}); reconnecting, one more try")
+    time.sleep(3)
+    try:
+        phone.connect()
+        return _ensure_awake_unlocked_once()
+    except PhoneError as exc:
+        log(f"automatic unlock failed: {exc}")
+        _note_unlock_failure("lost the link to the phone: " + str(exc))
+        return "locked"
+
+
+def _ensure_awake_unlocked_once() -> str:
     """'ok' | 'locked'. Wakes the screen; if the phone is locked and the user saved an unlock PIN
     (and auto_unlock is on) unlocks it -- remembering to lock it again afterwards (relock_if_we_unlocked)."""
     global _UNLOCKED_BY_US
@@ -307,6 +369,10 @@ def ensure_awake_unlocked() -> str:
             audit("unlock", "ok", "unlocked the phone with your saved PIN")
         return "ok"
     except PhoneError as exc:
+        if _link_trouble(str(exc)) and not getattr(phone, "SECRET_ENTERED", False):
+            raise  # ensure_awake_unlocked reconnects and tries once more
+        if getattr(phone, "SECRET_ENTERED", False):
+            _UNLOCKED_BY_US = True  # the PIN went in: the phone may be open, so lock it afterwards
         log(f"automatic unlock failed: {exc}")
         _note_unlock_failure(str(exc))
         if phone.unlock_paused():  # a wrong-PIN message was shown just now
@@ -370,8 +436,43 @@ def relock_if_we_unlocked() -> None:
                 log("screen off; the phone locks after its lock-screen delay")
                 audit("lock", "ok", "screen off; the phone locks after its lock-screen delay")
         except PhoneError as exc:
+            global _RELOCK_PENDING_SINCE
+            _RELOCK_PENDING_SINCE = time.time()
             log(f"could not lock the phone again: {exc}")
-            audit("lock", "failed", f"could not lock the phone again: {exc}")
+            audit("lock", "failed", f"could not lock the phone again ({(str(exc).splitlines() or [''])[0][:80]}); "
+                  "trying again in a moment")
+
+
+_RELOCK_PENDING_SINCE = 0.0
+
+
+def retry_relock() -> None:
+    """Locking failed a moment ago (the link dropped): do it now -- but only within 90 seconds and
+    only if the phone still looks as we left it (home screen or InTouch in front). If the owner has
+    picked it up since, locking it under them would be wrong: then they are told instead."""
+    global _RELOCK_PENDING_SINCE
+    if not _RELOCK_PENDING_SINCE:
+        return
+    waited = time.time() - _RELOCK_PENDING_SINCE
+    try:
+        st = phone.screen_state()
+        if st["locked"]:
+            _RELOCK_PENDING_SINCE = 0.0
+            audit("lock", "ok", "the phone is locked")
+            return
+        if waited <= 90 and not user_is_busy(config()):
+            phone.shell("input keyevent 3")
+            if phone.lock():
+                _RELOCK_PENDING_SINCE = 0.0
+                log("locked the phone again (second try)")
+                audit("lock", "ok", "locked the phone again (second try)")
+            return
+    except PhoneError:
+        if waited <= 90:
+            return  # link still down: try on the next tick
+    _RELOCK_PENDING_SINCE = 0.0
+    notify("Check your phone is locked", "I unlocked it for InTouch and could not lock it again "
+           "afterwards (I lost the link to the phone).", nid="intouch-relock")
 
 
 LOGIN_ERROR_WORDS = ("failed", "incorrect", "invalid", "locked", "not match", "wrong", "error",
@@ -770,6 +871,11 @@ def _on_main_tabs(elems: list[dict]) -> bool:
         any(e["text"] in TAB_TITLES for e in elems)
 
 
+# Pages of these apps open on top of InTouch's own task (from its login form): bringing InTouch
+# forward just shows them again, so they are closed with BACK. Anything else gets HOME.
+LEAVE_WITH_BACK = ("com.google.android.gms", "com.android.credentialmanager")
+
+
 def open_intouch(cfg: dict) -> list[dict]:
     """Bring InTouch to its main tabs, whatever state the (erratic) app is in.
 
@@ -869,7 +975,19 @@ def open_intouch(cfg: dict) -> list[dict]:
             if relaunches >= 2:
                 break
             if relaunches == 1:
-                phone.shell("input keyevent 3")
+                try:
+                    front = phone.foreground().split("/")[0]
+                except PhoneError:
+                    front = ""
+                if front in LEAVE_WITH_BACK and not any(e["pkg"] == cfg["package"] for e in elems) \
+                        and not phone.in_call():
+                    # Another app's page on top of InTouch's own (seen: Google Password Manager,
+                    # opened from the login form). BACK closes that page -- it is not InTouch
+                    # that receives it.
+                    phone.shell("input keyevent 4")
+                    log(f"pressed BACK to leave {front}")
+                else:
+                    phone.shell("input keyevent 3")
                 time.sleep(1.0)
             phone.open_app(cfg["package"])
             relaunches += 1
@@ -983,10 +1101,33 @@ def _calendar_noise(t: str) -> bool:
         or bool(re.match(r"^[A-Z][a-z]+ \d{4}$", t)))
 
 
+def _calendar_look() -> tuple[list[dict], dict]:
+    """The Calendar's day cells, looked at up to three times (a page takes a moment to draw, and
+    InTouch shows "Offline" for a moment after it comes forward). Raises if they do not come."""
+    why = ""
+    for _ in range(3):
+        elems = screen()
+        visible = _day_cells(elems)
+        offline = any(x.strip().lower() == "offline" for x in _texts(elems))
+        if visible and not offline:
+            return elems, visible
+        st = phone.screen_state()
+        if st["locked"] or not st["awake"]:
+            raise PhoneError("Calendar read stopped: the screen went off or locked.")
+        why = ("InTouch is offline, so its calendar cannot be trusted" if offline
+               else "the Calendar did not show its days. Screen: " + _say(elems, 80))
+        time.sleep(2.5)
+    raise PhoneError("Calendar read stopped: " + why)
+
+
 def read_calendar_shifts(cfg: dict, weeks: int | None = None) -> list[dict]:
     """Shifts further ahead than the Shift List shows. On the Calendar, a purple dot under a day
     means a scheduled shift; tapping the day shows its card ("Fri 07:00 - 19:00"), and the tapped
-    cell gives the exact date. The calendar then shows one week; the arrow moves a week on."""
+    cell gives the exact date. In week view the arrow moves a week on.
+
+    An empty answer from here once deleted every saved shift (2 Dec 2026: the screen went off in
+    the middle of the read). So this either accounts for EVERY day from today to the end of the
+    range -- week by week, starting on today's week -- or raises; it never returns a guess."""
     weeks = weeks or cfg.get("calendar_weeks", 3)
     today = dt.date.today()
     open_tab(cfg, 1)
@@ -994,36 +1135,54 @@ def read_calendar_shifts(cfg: dict, weeks: int | None = None) -> list[dict]:
     if today_btn:
         phone.tap_xy(*today_btn["center"])
         time.sleep(2)
+    elems, visible = _calendar_look()
+    if today not in visible:
+        raise PhoneError("Calendar read stopped: the Calendar is not showing today.")
+    if len(visible) > 7:  # month view: tapping a day switches to that day's week
+        phone.tap_xy(*visible[today]["center"])
+        time.sleep(2)
+        elems, visible = _calendar_look()
+        if len(visible) > 7 or today not in visible:
+            raise PhoneError("Calendar read stopped: could not switch the Calendar to its week view.")
     found: list[dict] = []
-    done: set[dt.date] = set()
     last = today + dt.timedelta(weeks=weeks)
-    for _ in range(weeks + 2):
-        elems = screen()
-        visible = _day_cells(elems)
-        cells = {d: e for d, e in visible.items() if today <= d <= last and d not in done}
-        if not cells and visible and max(visible) > last:
-            break
+    need = {today + dt.timedelta(days=i) for i in range((last - today).days)}
+    checked: set[dt.date] = set()
+    week_end = None
+    for _ in range(weeks + 3):
+        if len(visible) > 7:
+            raise PhoneError("Calendar read stopped: the Calendar left its week view.")
+        if week_end is not None and max(visible) <= week_end:
+            raise PhoneError("Calendar read stopped: the Calendar did not move on to the next week.")
+        week_end = max(visible)
+        cells = {d: e for d, e in visible.items() if d in need and d not in checked}
         img = phone.screencap_rgba()
+        if not phone.screen_state()["awake"]:
+            raise PhoneError("Calendar read stopped: the screen went off.")
         for d in sorted(d for d, e in cells.items() if _has_shift_dot(img, e)):
-            cell = _day_cells(screen()).get(d)  # tapping a day can change the layout
+            cell = _day_cells(screen()).get(d)
             if cell is None:
-                continue  # picked up when its week is shown
+                raise PhoneError(f"Calendar read stopped: lost sight of {d:%a %d %b} while reading it.")
             phone.tap_xy(*cell["center"])
             time.sleep(2)
             texts = [t for t in _texts(screen()) if not _calendar_noise(t)]
             day_shifts = [s for s in parse_shifts([f"{d:%A %d %B %Y}"] + texts, today)
                           if s["start"][:10] == d.isoformat()]
             if not day_shifts:
-                log(f"calendar: {d} has a shift dot but no time was read: " + " | ".join(texts)[:150])
+                log(f"calendar: {d} has a shift dot but no time was read: " + _scrub(" | ".join(texts))[:150])
             found += day_shifts
-            done.add(d)
-        if len(visible) <= 7:
-            done.update(cells)  # week view: these days are all checked
+        checked.update(cells)
+        if need <= checked:
+            break
         nxt = next((e for e in screen() if "next month" in e["desc"].lower()), None)
         if not nxt:
             break
         phone.tap_xy(*nxt["center"])
         time.sleep(2.5)
+        elems, visible = _calendar_look()
+    left = need - checked
+    if left:
+        raise PhoneError(f"Calendar read stopped early: {len(left)} day(s) from {min(left):%a %d %b} were not checked.")
     return found
 
 
@@ -1195,12 +1354,42 @@ def ai_extract(texts: list[str], cfg: dict) -> list[dict]:
     return shifts
 
 
-def merge_schedule(found: list[dict], replace_source: bool) -> list[dict]:
-    """Keep manual shifts; replace app-derived future shifts with what was just read."""
-    now = dt.datetime.now()
+MISSING_READS = 3      # a saved shift is dropped only after this many reads without it ...
+MISSING_GAP_HOURS = 3  # ... each at least this long after the one before (a retried read is not news) ...
+MISSING_HOURS = 12     # ... and spread over at least this long in all
+
+
+def merge_schedule(found: list[dict], replace_source: bool, now: dt.datetime | None = None) -> list[dict]:
+    """Add what was just read; keep manual shifts. With ``replace_source`` a saved shift that this
+    read did not show is marked missing -- and dropped only once it has been missing from
+    MISSING_READS separate reads over MISSING_HOURS. A single read can be wrong (screen off
+    mid-read, InTouch offline); trying to book on to a cancelled shift costs nothing, losing a
+    real one costs a missed book-on."""
+    now = now or dt.datetime.now()
     old = load_json(SCHEDULE_FILE, [])
-    keep = [s for s in old if s.get("source") == "manual" or not replace_source]
-    by_start = {s["start"]: s for s in keep}
+    fresh = {s["start"]: s for s in found}
+    by_start: dict[str, dict] = {}
+    for s in old:
+        key = s["start"]
+        if s.get("source") == "manual":
+            by_start[key] = s
+        elif key in fresh:  # seen again: fresh details (the end time may have changed), marks gone
+            new = dict(fresh[key])
+            if not new.get("end") and s.get("end"):
+                new["end"] = s["end"]
+            by_start[key] = new
+        elif not replace_source:
+            by_start[key] = s
+        else:
+            since = s.get("missing_since") or now.isoformat(timespec="minutes")
+            last = s.get("missing_last")
+            n = s.get("missing", 0)
+            if not last or (now - dt.datetime.fromisoformat(last)).total_seconds() >= MISSING_GAP_HOURS * 3600:
+                n, last = n + 1, now.isoformat(timespec="minutes")
+            hours = (now - dt.datetime.fromisoformat(since)).total_seconds() / 3600
+            if n >= MISSING_READS and hours >= MISSING_HOURS:
+                continue  # really gone
+            by_start[key] = {**s, "missing": n, "missing_since": since, "missing_last": last}
     for s in found:
         by_start.setdefault(s["start"], s)
     horizon = now - dt.timedelta(days=1)
@@ -1224,6 +1413,55 @@ def has_shift_content(texts: list[str]) -> bool:
                and NO_SHIFTS_TEXT not in t.lower() for t in texts)
 
 
+def _counter(name: str, reset: bool = False, gap_hours: float = 0) -> dict:
+    """A small persistent counter in the state folder: {"n", "since", "last"}. Counts at most once
+    per ``gap_hours``."""
+    path = STATE_DIR / name
+    if reset:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"n": 0}
+    c = load_json(path, {})
+    now = dt.datetime.now()
+    last = c.get("last")
+    if not last or (now - dt.datetime.fromisoformat(last)).total_seconds() >= gap_hours * 3600:
+        c = {"n": c.get("n", 0) + 1, "since": c.get("since") or now.isoformat(timespec="minutes"),
+             "last": now.isoformat(timespec="minutes")}
+        save_json(path, c)
+    return c
+
+
+def _calendar_fails(reset: bool = False) -> int:
+    return _counter("calendar_fails.json", reset).get("n", 0)
+
+
+def _doubt(reset: bool = False) -> dict:
+    return _counter("doubt.json", reset, gap_hours=MISSING_GAP_HOURS)
+
+
+def _believe_big_loss(absent: int, known: int) -> bool:
+    """A read without most of the saved shifts. Believed only once it has been seen on three
+    separate reads over a day and a half; the owner is told the first time."""
+    c = _doubt()
+    hours = (dt.datetime.now() - dt.datetime.fromisoformat(c["since"])).total_seconds() / 3600
+    log(f"this read showed only {known - absent} of {known} saved shifts (seen {c['n']} time(s) over {hours:.0f} h)")
+    if c["n"] >= 3 and hours >= 36:
+        _doubt(reset=True)
+        audit("read", "info", f"InTouch has shown only {known - absent} of {known} saved shifts for a day and "
+              "a half; now believed")
+        return True
+    if c["n"] == 1:
+        audit("read", "failed", f"InTouch showed only {known - absent} of {known} saved shifts; not believed, "
+              "saved shifts kept")
+        notify("InTouch shows fewer shifts than I have saved",
+               f"This read showed only {known - absent} of your {known} saved shifts. I keep them all and "
+               "still book on; if InTouch stays like this for a day and a half I will drop the others.",
+               nid="intouch-doubt")
+    return False
+
+
 def refresh_schedule(cfg: dict) -> list[dict]:
     shift_texts, _ = read_shift_list(cfg, pages=cfg.get("read_pages", 6))
     # Only the Shift List: its cards sit under day headings. The Calendar tab lists a shift as
@@ -1234,11 +1472,24 @@ def refresh_schedule(cfg: dict) -> list[dict]:
     if cfg.get("read_calendar", True):
         try:  # the Shift List only shows the next day or so; the Calendar shows weeks ahead
             seen = {s["start"] for s in found}
-            found += [s for s in read_calendar_shifts(cfg) if s["start"] not in seen]
+            from_calendar = read_calendar_shifts(cfg)
+            today_iso = dt.date.today().isoformat()
+            until = (dt.date.today() + dt.timedelta(weeks=cfg.get("calendar_weeks", 3))).isoformat()
+            days = {s["start"][:10] for s in from_calendar}
+            blind = [s for s in found if today_iso < s["start"][:10] < until and s["start"][:10] not in days]
+            if blind:  # the list shows a shift on a day where the Calendar walk saw none: it was blind
+                raise PhoneError(f"the Calendar did not show the {_shift_label(blind[0])} shift that the "
+                                 "Shift List has")
+            found += [s for s in from_calendar if s["start"] not in seen]
+            _calendar_fails(reset=True)
         except PhoneError as exc:
             calendar_ok = False  # keep the shifts we already know rather than "remove" them
             log(f"calendar read failed: {exc}")
             audit("read", "failed", f"calendar part: {exc}")
+            if _calendar_fails() == 3:
+                notify("Can't read the InTouch calendar",
+                       "Three reads in a row could not go through the calendar, so I only see the shifts "
+                       "on the Shift List (the next day or so). Saved shifts are kept.", nid="intouch-read")
     if not found and cfg["use_ai_for_schedule"] and has_shift_content(texts) \
             and not any(t.strip().lower() == "time on site" for t in shift_texts):
         found = ai_extract(texts, cfg)
@@ -1246,12 +1497,26 @@ def refresh_schedule(cfg: dict) -> list[dict]:
     # While a shift is running the first tab shows "On Site", not the list: what the list would have
     # shown is unknown then, so nothing is treated as removed.
     on_site = any(t.strip().lower() == "time on site" for t in shift_texts)
-    sched = merge_schedule(found, replace_source=calendar_ok and not on_site)
+    now_iso = dt.datetime.now().isoformat(timespec="minutes")
+    trusted = calendar_ok and not on_site
+    known_ahead = [s for s in before.values() if s["start"] > now_iso]
+    shown = {s["start"] for s in found}
+    absent = [s for s in known_ahead if s["start"] not in shown]
+    if trusted and len(absent) >= 3 and len(absent) > len(known_ahead) / 2:
+        # Most of the saved shifts gone at once: far more likely a bad read than a real change.
+        trusted = _believe_big_loss(len(absent), len(known_ahead))
+    elif trusted:
+        _doubt(reset=True)
+    sched = merge_schedule(found, replace_source=trusted)
+    if trusted:
+        for s in sched:
+            if s.get("missing") == 1 and s["start"] > now_iso and not before.get(s["start"], {}).get("missing"):
+                audit("shift", "info", f"not shown in this read: {_shift_label(s)} -- kept; dropped only if it "
+                      "stays away for a day", shift=s["start"])
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     (STATE_DIR / "last_read.txt").write_text("\n".join(texts))
     log(f"schedule refreshed: {len(found)} shift(s) read, {len(sched)} saved")
     after = {s["start"]: s for s in sched if s.get("source") != "manual"}
-    now_iso = dt.datetime.now().isoformat(timespec="minutes")
     added = [s for k, s in after.items() if k not in before and k > now_iso]
     removed = [s for k, s in before.items() if k not in after and k > now_iso]
     for s in added:
@@ -1268,7 +1533,10 @@ def refresh_schedule(cfg: dict) -> list[dict]:
     upcoming = [s for s in sched if s["start"] > now_iso]
     audit("read", "ok", f"{len(upcoming)} upcoming shift(s)" +
           (": " + "; ".join(_shift_label(s) for s in upcoming[:6]) if upcoming else ""))
-    phone.shell("input keyevent 3")  # back to home screen
+    try:
+        phone.shell("input keyevent 3")  # back to home screen
+    except PhoneError:
+        pass  # the read is complete; a link drop on the way out does not make it a failed read
     return sched
 
 
@@ -1570,6 +1838,7 @@ def book_on_once(cfg: dict, dry_run: bool = False, shift: dict | None = None) ->
     booked | already | not_available | failed | locked | error | dry_run."""
     took_over = False
     try:
+        _stop_ghost()
         access = ensure_awake_unlocked()
         if access == "in_call":
             return "in_call", "a phone call is in progress"
@@ -1656,6 +1925,9 @@ def book_on_once(cfg: dict, dry_run: bool = False, shift: dict | None = None) ->
 
 
 # ---------------------------------------------------------------- phone-control link
+_WIFI_DEBUG_TRIED: list[float] = []
+
+
 def reconnect_adb() -> bool:
     """Bring back adb-over-localhost after a reboot without a PC, when possible.
 
@@ -1667,6 +1939,23 @@ def reconnect_adb() -> bool:
         phone.connect()
         return True
     except PhoneError:
+        pass
+    # After a restart Wireless debugging is off. If the owner allowed Termux to change that setting
+    # (adb: pm grant com.termux android.permission.WRITE_SECURE_SETTINGS) switch it back on; without
+    # the permission this does nothing.
+    global _WIFI_DEBUG_TRIED
+    try:
+        get = ["settings", "get", "global", "adb_wifi_enabled"]
+        on = subprocess.run(get, capture_output=True, text=True, timeout=15).stdout.strip()
+        recent = [x for x in _WIFI_DEBUG_TRIED if time.time() - x < 6 * 3600]
+        if on == "0" and len(recent) < 3 and (not recent or time.time() - recent[-1] > 900):
+            _WIFI_DEBUG_TRIED = recent + [time.time()]  # at most 3 tries in 6 h, 15 min apart
+            subprocess.run(["settings", "put", "global", "adb_wifi_enabled", "1"], capture_output=True,
+                           text=True, timeout=15)
+            time.sleep(4)
+            if subprocess.run(get, capture_output=True, text=True, timeout=15).stdout.strip() == "1":
+                log("switched Wireless debugging back on")
+    except (OSError, subprocess.SubprocessError):
         pass
     # Termux's adb has no mDNS, so find the Wireless-debugging port by probing this phone's own
     # listening TCP ports on localhost (refused ports answer instantly; takes a few seconds).
@@ -1727,6 +2016,7 @@ class _Service:
         self.link_ok = True
         self.last_link_check = 0.0
         self.link_alerted_at = 0.0
+        self.link_gap = 30.0  # while the link is down: 30 s, 1, 2, 5 min between tries
 
     def save(self) -> None:
         save_json(STATE_FILE, self.state)
@@ -1734,6 +2024,8 @@ class _Service:
     def link(self, cfg: dict, force: bool = False) -> bool:
         if not force and time.time() - self.last_link_check < 300 and self.link_ok:
             return True
+        if not force and not self.link_ok and time.time() - self.last_link_check < self.link_gap:
+            return False
         self.last_link_check = time.time()
         try:
             phone.ensure_connected()
@@ -1748,14 +2040,17 @@ class _Service:
             nxt = next_shift(load_json(SCHEDULE_FILE, []), cfg)
             when = f" before your {nxt['start'][5:].replace('T', ' ')} shift" if nxt else ""
             if time.time() - self.link_alerted_at > 4 * 3600:
-                notify("Auto book-on can't control the phone",
-                       f"Phone restarted? Re-enable it{when}: run `adb tcpip 5555` from the PC "
-                       "(or Wireless debugging -- see the phone-control skill).", nid="intouch-link")
+                notify("Auto book-on is OFF until you reconnect it",
+                       f"The phone was restarted, so I can't control it{when}. To switch me back on: "
+                       "Settings > Developer options > Wireless debugging ON (on Wi-Fi) and I reconnect "
+                       "by myself within 5 minutes -- or plug the phone into the PC. Until then, book on "
+                       "by hand.", nid="intouch-link")
                 self.link_alerted_at = time.time()
             if self.link_ok:
                 log("phone-control link is down")
         elif not self.link_ok:
             log("phone-control link is back")
+        self.link_gap = 30.0 if ok else min(300.0, self.link_gap * 2)
         self.link_ok = ok
         return ok
 
@@ -1805,6 +2100,7 @@ class _Service:
         sched = load_json(SCHEDULE_FILE, [])
         try:
             if self.link(cfg):
+                retry_relock()
                 resume_unlock_if_user_unlocked()
         except Exception as exc:  # a link hiccup must not cost a book-on attempt
             log(f"link check failed (continuing): {exc!r}"[:300])
