@@ -604,6 +604,7 @@ def listen() -> int:
     time.sleep(0.4)
     if listener_pid() != os.getpid():
         return 0  # another listener started in the same instant and holds the file: one is enough
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so the event reader below is closed, not orphaned
     gesture = Gesture()
     log("gesture listener started")
     while gesture_settings() is not None:
