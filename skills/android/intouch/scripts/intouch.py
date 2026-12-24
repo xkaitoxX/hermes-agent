@@ -1968,6 +1968,26 @@ def book_on_once(cfg: dict, dry_run: bool = False, shift: dict | None = None) ->
 _WIFI_DEBUG_TRIED: list[float] = []
 
 
+# From an app (Termux) a plain `settings get/put` dies with "getCurrentUser() ... requires
+# INTERACT_ACROSS_USERS" -- seen on the owner's phone, 24 Dec. Naming the user avoids that lookup;
+# the `content` command is a second way to the same setting.
+_WIFI_DEBUG_GETS = (["settings", "--user", "0", "get", "global", "adb_wifi_enabled"],
+                    ["settings", "get", "global", "adb_wifi_enabled"])
+_WIFI_DEBUG_PUTS = (["settings", "--user", "0", "put", "global", "adb_wifi_enabled", "1"],
+                    ["content", "insert", "--user", "0", "--uri", "content://settings/global",
+                     "--bind", "name:s:adb_wifi_enabled", "--bind", "value:s:1"],
+                    ["settings", "put", "global", "adb_wifi_enabled", "1"])
+
+
+def _wifi_debug_setting() -> str:
+    """'1' / '0' for Wireless debugging, '' when it cannot be read."""
+    for get in _WIFI_DEBUG_GETS:
+        out = subprocess.run(get, capture_output=True, text=True, timeout=15).stdout.strip()
+        if out in ("0", "1"):
+            return out
+    return ""
+
+
 def reconnect_adb() -> bool:
     """Bring back adb-over-localhost after a reboot without a PC, when possible.
 
@@ -1985,16 +2005,18 @@ def reconnect_adb() -> bool:
     # the permission this does nothing.
     global _WIFI_DEBUG_TRIED
     try:
-        get = ["settings", "get", "global", "adb_wifi_enabled"]
-        on = subprocess.run(get, capture_output=True, text=True, timeout=15).stdout.strip()
+        on = _wifi_debug_setting()
         recent = [x for x in _WIFI_DEBUG_TRIED if time.time() - x < 6 * 3600]
         if on == "0" and len(recent) < 3 and (not recent or time.time() - recent[-1] > 900):
             _WIFI_DEBUG_TRIED = recent + [time.time()]  # at most 3 tries in 6 h, 15 min apart
-            subprocess.run(["settings", "put", "global", "adb_wifi_enabled", "1"], capture_output=True,
-                           text=True, timeout=15)
-            time.sleep(4)
-            if subprocess.run(get, capture_output=True, text=True, timeout=15).stdout.strip() == "1":
-                log("switched Wireless debugging back on")
+            for put in _WIFI_DEBUG_PUTS:
+                subprocess.run(put, capture_output=True, text=True, timeout=15)
+                time.sleep(4)
+                if _wifi_debug_setting() == "1":
+                    log("switched Wireless debugging back on")
+                    break
+            else:
+                log("could not switch Wireless debugging on (no Wi-Fi, or the permission is missing)")
     except (OSError, subprocess.SubprocessError):
         pass
     # Termux's adb has no mDNS, so find the Wireless-debugging port by probing this phone's own
