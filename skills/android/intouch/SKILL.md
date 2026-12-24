@@ -28,6 +28,18 @@ the user. If the window closes without a book-on it notifies them to do it by ha
   time on screen and taps the book-on control of that card only.
 - When the user asks what the service did, or why a book-on failed, run `$IT audit` (add
   `--failures` for problems only) and summarise it (its output is scrubbed of the saved password).
+- When a shift's window closed without a book-on by the service but a schedule read saw InTouch's
+  On Site screen counting from that shift's start, the audit says `already ... (booked on by hand)`
+  and no "NOT booked on" alarm is sent (typical for a same-day shift InTouch listed late). In every
+  other case a closed window without a book-on is `missed`, with the alarm.
+- When a book-on needs the user's hands -- the phone is locked and cannot be woken (in a pocket or
+  bag), or the phone-control link is down -- the notification comes with three long vibrations
+  (`"buzz_when_stuck": false` in the config switches them off; they are not felt if the user has
+  turned vibration off altogether).
+- After a phone restart the link stays down until Wireless debugging is switched on again by hand
+  (on Wi-Fi) or the phone is plugged into the PC. The service does try to switch it on itself, but
+  Android is expected to refuse that to an app (the log then says so once); never promise the user
+  that it reconnects by itself after a restart.
 - InTouch day headings have no year ("SUNDAY 22ND NOVEMBER"); a shift may show as a range
   ("Sun 07:00 - 19:00") or as a start plus length ("Sun 07:00" + "12 hr"). "On Site" on a card
   means booked on.

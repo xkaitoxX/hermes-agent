@@ -813,16 +813,36 @@ def test_link_dropping_during_unlock_is_retried_once(intouch, env, monkeypatch):
     monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", False)
 
 
+def test_link_dropping_twice_during_unlock_is_no_link_not_a_locked_phone(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": True, "locked": True})
+    monkeypatch.setattr(intouch.phone, "pin_saved", lambda: True)
+    monkeypatch.setattr(intouch.phone, "unlock_paused", lambda: False)
+    monkeypatch.setattr(intouch.phone, "connect", lambda: "connected")
+    monkeypatch.setattr(intouch.phone, "SECRET_ENTERED", False)
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", False)
+    calls = []
+
+    def unlock():
+        calls.append(1)
+        raise intouch.PhoneError("adb: device offline")
+    monkeypatch.setattr(intouch.phone, "unlock", unlock)
+    assert intouch.ensure_awake_unlocked() == "no_link" and len(calls) == 2
+    assert intouch._UNLOCKED_BY_US is False                  # no PIN went in
+
+
 def test_link_dropping_after_the_pin_was_typed_is_never_retried(intouch, env, monkeypatch):
     monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
     monkeypatch.setattr(intouch.phone, "screen_state", lambda: {"awake": True, "locked": True})
     monkeypatch.setattr(intouch.phone, "pin_saved", lambda: True)
     monkeypatch.setattr(intouch.phone, "unlock_paused", lambda: False)
-    monkeypatch.setattr(intouch.phone, "SECRET_ENTERED", True)
+    monkeypatch.setattr(intouch.phone, "SECRET_ENTERED", False)
+    monkeypatch.setattr(intouch.phone, "connect", lambda: pytest.fail("no second try once the PIN is in"))
     calls = []
 
     def unlock():
         calls.append(1)
+        intouch.phone.SECRET_ENTERED = True                  # what phone.unlock does as it types the PIN
         raise intouch.PhoneError("error: closed")
     monkeypatch.setattr(intouch.phone, "unlock", unlock)
     assert intouch.ensure_awake_unlocked() == "locked" and len(calls) == 1

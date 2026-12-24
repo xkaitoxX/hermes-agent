@@ -72,6 +72,7 @@ DEFAULTS = {
     "auto_book_on": True,
     "auto_unlock": True,  # only takes effect once the user saved a PIN (phone.py set-unlock-pin)
     "use_ai_for_schedule": True,
+    "buzz_when_stuck": True,  # three long vibrations when a book-on needs the owner's hands
     "ai_command": "hermes-custom --provider deepseek -m deepseek-chat -z",
     "book_on_labels": ["pin in", "book on", "sign on", "pin on", "clock in", "check in", "start shift",
                        "book in"],
@@ -210,6 +211,26 @@ def notify(title: str, text: str, nid: str = "intouch") -> None:
                             "--priority", "high", "--sound"], capture_output=True, timeout=20)
         except (OSError, subprocess.SubprocessError) as exc:
             log(f"notification could not be shown: {exc!r}"[:200])
+
+
+def buzz_hard(cfg: dict) -> None:
+    """Three long vibrations: the owner has to DO something for a book-on (take the phone out of a
+    pocket, unlock it, book on by hand). On 12 and 19 Dec 2026 two shifts were missed with the
+    phone locked and unwakeable for the whole window while five ordinary notifications went
+    unnoticed. Never raises, never waits; ``"buzz_when_stuck": false`` in the config switches it
+    off. (Termux:API vibrates as an alarm, so it is felt in silent mode -- unless the owner has
+    switched vibration off altogether.)"""
+    if not cfg.get("buzz_when_stuck", True) or not shutil.which("termux-vibrate"):
+        return
+    one = "timeout 8 termux-vibrate -f -d 900"
+    try:  # started and left alone: the six seconds must not be taken from the book-on window
+        subprocess.Popen(["sh", "-c", f"{one}; sleep 1.3; {one}; sleep 1.3; {one}"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        try:
+            log(f"could not vibrate: {exc!r}"[:200])
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- app navigation
@@ -361,9 +382,10 @@ def _link_trouble(msg: str) -> bool:
 
 
 def ensure_awake_unlocked() -> str:
-    """'ok' | 'locked' | 'in_call'. The link to the phone drops for a few seconds whenever adbd
-    restarts (charger plugged in or out): reconnect and try once more -- unless the PIN had already
-    been typed, which is never repeated."""
+    """'ok' | 'locked' | 'in_call' | 'no_link'. The link to the phone drops for a few seconds
+    whenever adbd restarts (charger plugged in or out): reconnect and try once more -- unless the PIN
+    had already been typed, which is never repeated. 'no_link' = the link dropped twice: nothing is
+    known about the lock screen or a call, so nobody is told to unlock anything."""
     phone.SECRET_ENTERED = False  # (it would otherwise still say "typed" from the last job)
     try:
         return _ensure_awake_unlocked_once()
@@ -378,7 +400,7 @@ def ensure_awake_unlocked() -> str:
     except PhoneError as exc:
         log(f"automatic unlock failed: {exc}")
         _note_unlock_failure("lost the link to the phone: " + str(exc))
-        return "locked"
+        return "no_link"
 
 
 def _ensure_awake_unlocked_once() -> str:
@@ -1355,11 +1377,17 @@ def parse_shifts(texts: list[str], today: dt.date | None = None) -> list[dict]:
         shifts.append({"start": start.isoformat(timespec="minutes"),
                        "end": end.isoformat(timespec="minutes") if end else None, "raw": t[:200],
                        "source": "parsed"})
-    seen, out = set(), []
+        if i and texts[i - 1].strip().lower() == "on site" and start.date() <= today:
+            # The card's own status line (it sits right above the time; "Scheduled" before a book-on):
+            # InTouch has the owner booked on for this very shift. See _Service.handle_shift.
+            shifts[-1]["on_site_seen"] = dt.datetime.now().isoformat(timespec="minutes")
+    seen, out = {}, []
     for s in shifts:  # the Shift List and the Calendar may both show a shift
         if s["start"] not in seen:
-            seen.add(s["start"])
+            seen[s["start"]] = s
             out.append(s)
+        elif s.get("on_site_seen"):
+            seen[s["start"]].setdefault("on_site_seen", s["on_site_seen"])
     return out
 
 
@@ -1412,11 +1440,14 @@ def merge_schedule(found: list[dict], replace_source: bool, now: dt.datetime | N
     for s in old:
         key = s["start"]
         if s.get("source") == "manual":
-            by_start[key] = s
+            seen = fresh.get(key, {}).get("on_site_seen")
+            by_start[key] = {**s, "on_site_seen": seen} if seen else s
         elif key in fresh:  # seen again: fresh details (the end time may have changed), marks gone
             new = dict(fresh[key])
             if not new.get("end") and s.get("end"):
                 new["end"] = s["end"]
+            if s.get("on_site_seen") and not new.get("on_site_seen"):
+                new["on_site_seen"] = s["on_site_seen"]
             by_start[key] = new
         elif not replace_source:
             by_start[key] = s
@@ -1504,6 +1535,7 @@ def _believe_big_loss(absent: int, known: int) -> bool:
 
 def refresh_schedule(cfg: dict) -> list[dict]:
     shift_texts, _ = read_shift_list(cfg, pages=cfg.get("read_pages", 6))
+    read_at = dt.datetime.now()  # when TIME ON SITE (if shown) was read; the Calendar walk takes minutes
     # Only the Shift List: its cards sit under day headings. The Calendar tab lists a shift as
     # "Fri 07:00 - 19:00" with no date, which once put a phantom shift on the wrong day.
     texts = list(shift_texts)
@@ -1521,6 +1553,9 @@ def refresh_schedule(cfg: dict) -> list[dict]:
                 raise PhoneError(f"the Calendar did not show the {_shift_label(blind[0])} shift that the "
                                  "Shift List has")
             found += [s for s in from_calendar if s["start"] not in seen]
+            for s in from_calendar:  # the Calendar's card may be the one that says "On Site"
+                if s.get("on_site_seen"):
+                    next(x for x in found if x["start"] == s["start"]).setdefault("on_site_seen", s["on_site_seen"])
             _calendar_fails(reset=True)
         except PhoneError as exc:
             calendar_ok = False  # keep the shifts we already know rather than "remove" them
@@ -1538,6 +1573,20 @@ def refresh_schedule(cfg: dict) -> list[dict]:
     # shown is unknown then, so nothing is treated as removed.
     on_site = any(t.strip().lower() == "time on site" for t in shift_texts)
     now_iso = dt.datetime.now().isoformat(timespec="minutes")
+    if on_site:
+        # The first tab is the On Site screen (no shift card on it; the shifts then come from the
+        # Calendar). TIME ON SITE counts from the running shift's START, whenever the owner pinned
+        # in, so a shift that started that long ago is the one InTouch has booked on. Remembered so
+        # that a shift first heard of after its window is not reported as "NOT booked on"
+        # (handle_shift). On the Shift List the card's own "On Site" line says it: parse_shifts.
+        on_for = _time_on_site_in(list(shift_texts))
+        for s in found:
+            try:
+                since = read_at - dt.datetime.fromisoformat(s["start"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if on_for is not None and abs((on_for - since).total_seconds()) <= 20 * 60:
+                s.setdefault("on_site_seen", now_iso)
     trusted = calendar_ok and not on_site
     known_ahead = [s for s in before.values() if s["start"] > now_iso]
     shown = {s["start"] for s in found}
@@ -1820,7 +1869,10 @@ def _pin_in_flow(cfg: dict, start: dt.datetime) -> tuple[str, str]:
 def _time_on_site(elems: list[dict]) -> dt.timedelta | None:
     """The On Site screen's TIME ON SITE value. It counts from the shift's START: "-4 min" when
     pinned in four minutes early."""
-    texts = _texts(elems)
+    return _time_on_site_in(_texts(elems))
+
+
+def _time_on_site_in(texts: list[str]) -> dt.timedelta | None:
     for i, t in enumerate(texts[:-1]):
         if t.strip().lower() == "time on site":
             raw = texts[i + 1].strip()
@@ -1884,6 +1936,8 @@ def book_on_once(cfg: dict, dry_run: bool = False, shift: dict | None = None) ->
             return "in_call", "a phone call is in progress"
         if access == "locked":
             return "locked", "phone is locked"
+        if access == "no_link":
+            return "no_link", "lost the link to the phone while checking the lock screen"
         took_over = True
         texts, elems = read_shift_list(cfg)
         if _on_site_screen(elems):
@@ -1965,27 +2019,71 @@ def book_on_once(cfg: dict, dry_run: bool = False, shift: dict | None = None) ->
 
 
 # ---------------------------------------------------------------- phone-control link
-_WIFI_DEBUG_TRIED: list[float] = []
+# After a restart Wireless debugging is off and so is the link. Termux was given
+# WRITE_SECURE_SETTINGS (with the owner's yes, 24 Dec 2026) so that the service could switch it back
+# on -- but Android's own source says the `settings` command refuses an app before it ever looks at
+# that permission (it first asks who the current user is, or for user 0's details, and both need
+# permissions no app can hold), and `content` is not available to an app at all. That is NOT yet
+# confirmed on this phone, so the one form that might work is still tried, cheaply:
+#   * refused or unreadable -> said once in the log, asked again only every 6 hours;
+#   * accepted but Android flips it straight back (no Wi-Fi, or a Wi-Fi network the owner never
+#     approved with "Always allow on this network" -- where each try also puts a question on the
+#     screen) -> tried again after 30 minutes, then once an hour;
+#   * already on -> left alone.
+_WIFI_DEBUG_GET = ["settings", "--user", "0", "get", "global", "adb_wifi_enabled"]
+_WIFI_DEBUG_PUT = ["settings", "--user", "0", "put", "global", "adb_wifi_enabled", "1"]
+_WIFI_DEBUG = {"at": 0.0, "gap": 900.0, "said": ""}
 
 
-# From an app (Termux) a plain `settings get/put` dies with "getCurrentUser() ... requires
-# INTERACT_ACROSS_USERS" -- seen on the owner's phone, 24 Dec. Naming the user avoids that lookup;
-# the `content` command is a second way to the same setting.
-_WIFI_DEBUG_GETS = (["settings", "--user", "0", "get", "global", "adb_wifi_enabled"],
-                    ["settings", "get", "global", "adb_wifi_enabled"])
-_WIFI_DEBUG_PUTS = (["settings", "--user", "0", "put", "global", "adb_wifi_enabled", "1"],
-                    ["content", "insert", "--user", "0", "--uri", "content://settings/global",
-                     "--bind", "name:s:adb_wifi_enabled", "--bind", "value:s:1"],
-                    ["settings", "put", "global", "adb_wifi_enabled", "1"])
+def _settings_cmd(cmd: list[str]) -> tuple[bool, str]:
+    """(it ran without complaint, its output -- or the first line of what went wrong). Never raises."""
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, repr(exc)[:120]
+    out = (getattr(done, "stdout", "") or "").strip()
+    err = ((getattr(done, "stderr", "") or "").strip().splitlines() or [""])[0]
+    if getattr(done, "returncode", 0) or "Exception" in err or "Exception" in out:
+        return False, (err or out or "no answer")[:160]
+    return True, out
 
 
-def _wifi_debug_setting() -> str:
-    """'1' / '0' for Wireless debugging, '' when it cannot be read."""
-    for get in _WIFI_DEBUG_GETS:
-        out = subprocess.run(get, capture_output=True, text=True, timeout=15).stdout.strip()
-        if out in ("0", "1"):
-            return out
-    return ""
+def _wifi_debug_reset() -> None:
+    _WIFI_DEBUG.update(at=0.0, gap=900.0, said="")  # the link is back: a later outage starts afresh
+
+
+def switch_wifi_debugging_on() -> None:
+    """One careful try to switch Wireless debugging back on (see the note above). Never raises."""
+    if time.time() - _WIFI_DEBUG["at"] < _WIFI_DEBUG["gap"]:
+        return
+    _WIFI_DEBUG["at"] = time.time()
+
+    def say(msg: str) -> None:
+        if _WIFI_DEBUG["said"] != msg:
+            _WIFI_DEBUG["said"] = msg
+            log(msg)
+
+    ok, value = _settings_cmd(_WIFI_DEBUG_GET)
+    if not ok or value not in ("0", "1"):
+        _WIFI_DEBUG["gap"] = 6 * 3600.0
+        say(f"cannot read the Wireless debugging switch from Termux ({value or 'no answer'}) -- after a "
+            "restart it has to be switched on by hand")
+        return
+    if value == "1":
+        return
+    ok, why = _settings_cmd(_WIFI_DEBUG_PUT)
+    if not ok:
+        _WIFI_DEBUG["gap"] = 6 * 3600.0
+        say(f"cannot switch Wireless debugging on from Termux ({why}) -- it has to be switched on by hand")
+        return
+    time.sleep(4)
+    if _settings_cmd(_WIFI_DEBUG_GET) == (True, "1"):
+        _WIFI_DEBUG["gap"] = 900.0
+        say("switched Wireless debugging back on")
+    else:
+        _WIFI_DEBUG["gap"] = min(_WIFI_DEBUG["gap"] * 2, 3600.0)
+        say("Android switched Wireless debugging straight off again (no Wi-Fi, or not a Wi-Fi network "
+            "approved with 'Always allow on this network'); trying again later")
 
 
 def reconnect_adb() -> bool:
@@ -1997,28 +2095,11 @@ def reconnect_adb() -> bool:
     """
     try:
         phone.connect()
+        _wifi_debug_reset()
         return True
     except PhoneError:
         pass
-    # After a restart Wireless debugging is off. If the owner allowed Termux to change that setting
-    # (adb: pm grant com.termux android.permission.WRITE_SECURE_SETTINGS) switch it back on; without
-    # the permission this does nothing.
-    global _WIFI_DEBUG_TRIED
-    try:
-        on = _wifi_debug_setting()
-        recent = [x for x in _WIFI_DEBUG_TRIED if time.time() - x < 6 * 3600]
-        if on == "0" and len(recent) < 3 and (not recent or time.time() - recent[-1] > 900):
-            _WIFI_DEBUG_TRIED = recent + [time.time()]  # at most 3 tries in 6 h, 15 min apart
-            for put in _WIFI_DEBUG_PUTS:
-                subprocess.run(put, capture_output=True, text=True, timeout=15)
-                time.sleep(4)
-                if _wifi_debug_setting() == "1":
-                    log("switched Wireless debugging back on")
-                    break
-            else:
-                log("could not switch Wireless debugging on (no Wi-Fi, or the permission is missing)")
-    except (OSError, subprocess.SubprocessError):
-        pass
+    switch_wifi_debugging_on()
     # Termux's adb has no mDNS, so find the Wireless-debugging port by probing this phone's own
     # listening TCP ports on localhost (refused ports answer instantly; takes a few seconds).
     for port in _open_local_ports(30000, 65535, skip={5555}):
@@ -2039,6 +2120,7 @@ def reconnect_adb() -> bool:
         try:
             phone.connect()
             log(f"phone-control link restored via wireless debugging (port {port})")
+            _wifi_debug_reset()
             return True
         except PhoneError:
             continue
@@ -2112,6 +2194,7 @@ class _Service:
                 log("phone-control link is down")
         elif not self.link_ok:
             log("phone-control link is back")
+            _wifi_debug_reset()
             if shutil.which("termux-notification-remove"):  # the "I'm OFF" notice is no longer true
                 try:
                     subprocess.run(["termux-notification-remove", "intouch-link"], capture_output=True, timeout=15)
@@ -2145,6 +2228,7 @@ class _Service:
             access = ensure_awake_unlocked()
             if access != "ok":
                 return postponed("call in progress" if access == "in_call" else
+                                 "lost the link to the phone" if access == "no_link" else
                                  "phone locked" + (" and auto-unlock is paused" if phone.unlock_paused() else ""))
             self.state.pop("last_postponed", None)
             self.state["takeovers"] = {"day": f"{now:%Y-%m-%d}", "n": self._takeovers_today(now) + 1}
@@ -2176,8 +2260,14 @@ class _Service:
         #    the very first start. Never during a window. Failed reads back off and give up.
         due = [f"{now:%Y-%m-%d} {h}" for h in cfg["check_times"]
                if now.strftime("%H:%M") >= h and not self.state["checks"].get(f"{now:%Y-%m-%d} {h}")]
-        pre = [s for s in sched if cfg.get("pre_window_read") and s["start"] not in self.state.get("pre_read", [])
-               and dt.timedelta(minutes=20) <= window(s, cfg)[0] - now <= dt.timedelta(minutes=75)]
+        pre = []
+        for s in sched if cfg.get("pre_window_read") else []:
+            try:
+                if s["start"] not in self.state.get("pre_read", []) \
+                        and dt.timedelta(minutes=20) <= window(s, cfg)[0] - now <= dt.timedelta(minutes=75):
+                    pre.append(s)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue
         fails = self.state.get("read_fails", 0)
         gap = 600 * 2 ** max(0, fails - 1)  # 10 min after a postponed/first failure, then 20, 40
         if (self.startup_pending or due or pre) and now.timestamp() - self.state.get("last_read_try", 0) >= gap \
@@ -2212,13 +2302,17 @@ class _Service:
                 sched = load_json(SCHEDULE_FILE, [])
             self.save()
         # 2. Book-on windows -- every shift on its own, so two shifts in a day are both handled.
+        cutoff = (now - dt.timedelta(days=3)).isoformat(timespec="minutes")
         for shift in sched:
             try:
+                if shift["start"] < cutoff:  # only still listed because no read has worked for days
+                    continue
                 self.handle_shift(shift, cfg, now)
             except Exception as exc:  # one shift's problem never blocks another's
-                log(f"book-on handling for {shift.get('start')} failed (continuing): {exc!r}"[:300])
-                audit("book_on", "error", f"unexpected problem: {exc!r}"[:200], shift=shift.get("start"))
-        cutoff = (now - dt.timedelta(days=3)).isoformat(timespec="minutes")
+                start = shift.get("start") if isinstance(shift, dict) else None
+                log(f"book-on handling for {start} failed (continuing): {exc!r}"[:300])
+                audit("book_on", "error", f"unexpected problem: {exc!r}"[:200],
+                      shift=start if isinstance(start, str) else None)
         self.state["shifts"] = {k: v for k, v in self.state["shifts"].items() if k >= cutoff}
         self.save()
 
@@ -2230,6 +2324,24 @@ class _Service:
         if st["status"] != "pending":
             return
         if now > closes:
+            seen = shift.get("on_site_seen")
+            if seen and st.get("last_outcome") in ("failed", "no_gps", "not_available", "other_shift") \
+                    and st.get("last_attempt", "")[:16] > seen[:16]:
+                seen = None  # I looked at InTouch after that and the shift was not On Site
+            if seen:
+                # A read saw InTouch itself showing this shift as On Site (its card says so, or the
+                # On Site screen was counting from this shift's start): the owner booked on by hand. Typical for a same-day shift the service only learned of
+                # after its window (1, 17 and 20 Dec 2026, each with a false "NOT booked on" hours
+                # later). Anything short of that proof still alarms below.
+                st["status"] = "already"
+                log(f"shift {shift['start']}: no book-on by me, but InTouch showed On Site for it at {seen[11:16]}")
+                audit("book_on", "already", f"window closed {closes:%H:%M} without a book-on by me, but InTouch "
+                      f"showed you On Site for this shift at {seen[11:16]} (booked on by hand). No alarm sent.",
+                      shift=shift["start"])
+                if st.get("opened_notified"):  # replace "I'll keep trying until ..." -- it is over
+                    notify("Booked on ✔", f"InTouch shows you On Site for the {label} shift{day} "
+                           "(booked on by hand).", nid=f"intouch-{shift['start']}")
+                return
             st["status"] = "missed"
             audit("book_on", "missed", f"window closed {closes:%H:%M} without a book-on; last result: "
                   f"{st.get('last_outcome', 'no attempt was possible')} {st.get('last_detail', '')[:150]}",
@@ -2249,7 +2361,7 @@ class _Service:
         last = st.get("last_attempt")
         # While the phone is locked, look again every ~20 s (a cheap check) so the book-on
         # happens within seconds of the user unlocking; otherwise every retry_every_min.
-        gap = 20 if st.get("last_outcome") in ("locked", "in_call") else \
+        gap = 20 if st.get("last_outcome") in ("locked", "in_call", "no_link") else \
             60 if st.get("last_outcome") in ("no_gps", "error") else cfg["retry_every_min"] * 60
         if last and (now - dt.datetime.fromisoformat(last)).total_seconds() < gap:
             return
@@ -2258,7 +2370,8 @@ class _Service:
         st["last_attempt"] = now.isoformat(timespec="seconds")
         st["attempts"] += 1
         t0 = time.time()
-        if not self.link(cfg, force=True):
+        link_down = not self.link(cfg, force=True)
+        if link_down:
             outcome, detail = "error", "phone-control link is down"
         else:
             outcome, detail = book_on_once(cfg, shift=shift)
@@ -2270,7 +2383,7 @@ class _Service:
         if allowed and allowed > now:
             st["not_before"] = allowed.isoformat(timespec="seconds")
             log(f"InTouch allows starting the {label} shift at {allowed:%H:%M}; next try then")
-        if outcome in ("locked", "in_call"):
+        if outcome in ("locked", "in_call", "no_link"):
             st["attempts"] -= 1  # a locked/in-call check is not a book-on attempt
             if st.get("last_logged") != outcome:
                 log(f"book-on for {shift['start']}: {detail} -- checking every 20 s")
@@ -2279,6 +2392,7 @@ class _Service:
             log(f"book-on attempt {st['attempts']} for {shift['start']}: {outcome} -- {detail}")
             audit("book_on", outcome, f"attempt {st['attempts']}: {detail}", shift=shift["start"])
         st["last_logged"] = outcome
+        st["no_link_n"] = st.get("no_link_n", 0) + 1 if outcome == "no_link" else 0
         if outcome in ("booked", "already"):
             st["status"] = outcome
             notify("Booked on ✔", f"InTouch: you're booked on for the {label} shift ({now:%H:%M}).",
@@ -2286,9 +2400,10 @@ class _Service:
         elif outcome == "locked":
             last_alert = st.get("locked_notified_at")
             if not last_alert or (now - dt.datetime.fromisoformat(last_alert)).total_seconds() >= 360:
-                notify("Unlock your phone", f"Unlock it and I'll book you on for {label} straight away "
-                       f"(window closes {closes:%H:%M}).", nid="intouch-unlock")
+                notify("Unlock your phone", f"Take it out and unlock it, and I'll book you on for {label} "
+                       f"straight away (window closes {closes:%H:%M}).", nid="intouch-unlock")
                 st["locked_notified_at"] = now.isoformat(timespec="seconds")
+                buzz_hard(cfg)
         elif outcome == "no_gps" and not st.get("gps_notified"):
             notify("InTouch can't see you on site yet",
                    f"{label} shift: InTouch's GPS check refused the book-on. I'll keep trying until "
@@ -2300,7 +2415,14 @@ class _Service:
                    f"I can't book you on for {label}: InTouch is still On Site from an earlier shift. "
                    "Pin out of that one (or pin in by hand).", nid=f"intouch-{shift['start']}")
             st["other_notified"] = True
-        elif outcome in ("error", "failed") and not st.get("error_notified"):
+        elif (link_down or st.get("no_link_n", 0) >= 4) and not st.get("link_alerted"):
+            # The link is down, or every check for the last minute or two lost it: nothing will
+            # happen by itself. Said once per shift, whatever was reported before.
+            notify("Auto book-on problem", f"I can't control the phone -- book on for {label} by hand. "
+                   f"Still retrying until {closes:%H:%M}.", nid=f"intouch-{shift['start']}")
+            st["link_alerted"] = True
+            buzz_hard(cfg)
+        elif outcome in ("error", "failed") and not link_down and not st.get("error_notified"):
             notify("Auto book-on problem", f"{detail[:150]} -- still retrying until {closes:%H:%M}.",
                    nid=f"intouch-{shift['start']}")
             st["error_notified"] = True
@@ -2349,7 +2471,10 @@ def daemon(cfg: dict) -> None:
 def _in_any_window(cfg: dict, now: dt.datetime) -> bool:
     """Skip schedule reads during a book-on window so they never delay a book-on attempt."""
     for shift in load_json(SCHEDULE_FILE, []):
-        opens, closes = window(shift, cfg)
+        try:
+            opens, closes = window(shift, cfg)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue  # a damaged entry: handle_shift reports it; it must not stop everything else
         if opens - dt.timedelta(minutes=5) <= now <= closes:
             return True
     return False

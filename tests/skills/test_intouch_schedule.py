@@ -746,3 +746,409 @@ def test_watchdog_that_cannot_be_scheduled_is_audited(intouch, service, monkeypa
     monkeypatch.setattr(intouch, "install_watchdog", boom)
     intouch.keep_watchdog()
     assert any("watchdog" in r["detail"] for r in intouch.read_audit(1) if r["result"] == "failed")
+
+
+# ---------------------------------------------------------------- 24 Dec 2026: late shifts, hard buzz, Wi-Fi debugging
+def _run(svc, clock, start, until):
+    clock["t"] = start
+    while clock["t"] <= until:
+        svc.tick(clock["t"])
+        clock["t"] += dt.timedelta(seconds=30)
+
+
+def _on_site_read(intouch, monkeypatch, on_for=None, card="On Site"):
+    """A real schedule read while a shift that started 45 minutes ago is running (real clock, as in
+    the service). With ``on_for`` the first tab is InTouch's On Site screen showing that TIME ON
+    SITE -- it has no shift card, the shift comes from the Calendar. Without it the Shift List is
+    shown and the shift's card carries the status line ``card``. Returns the shift's start."""
+    start = (dt.datetime.now() - dt.timedelta(minutes=45)).replace(second=0, microsecond=0)
+    shift = {"start": start.isoformat(timespec="minutes"),
+             "end": (start + dt.timedelta(hours=12)).isoformat(timespec="minutes")}
+    if on_for is not None:
+        texts = ["On Site", "Short Term Events", "1 Example Street", "TIME ON SITE", on_for, "DURATION", "12 hr",
+                 "CHECK CALL", "Call Sam Manager"]
+    else:
+        texts = ["Shift List", f"{start:%A %d %B %Y}", "Example Site 12 Hour", card, f"{start:%a %H:%M}", "12 hr"]
+    monkeypatch.setattr(intouch, "read_shift_list", lambda cfg, pages=1: (texts, []))
+    monkeypatch.setattr(intouch, "read_calendar_shifts", lambda cfg: [dict(shift)] if on_for is not None else [])
+    monkeypatch.setattr(intouch.phone, "shell", lambda cmd, timeout=30: "")
+    return start
+
+
+@pytest.mark.parametrize("on_for", ["45 min", None])
+def test_shift_first_seen_late_but_shown_on_site_raises_no_alarm(intouch, service, monkeypatch, on_for):
+    # 1, 17 and 20 Dec 2026: a read hours after the start was the first to show the 07:00 shift, with
+    # the owner already working it -- on the On Site screen ("45 min"), or as an "On Site" list card.
+    svc, sent = service
+    start = _on_site_read(intouch, monkeypatch, on_for)
+    sched = intouch.refresh_schedule(intouch.DEFAULTS)
+    shift, = [s for s in sched if s["start"] == start.isoformat(timespec="minutes")]
+    assert shift["on_site_seen"]
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: pytest.fail("its window is closed"))
+    sent.clear()
+    now = start + dt.timedelta(minutes=46)
+    svc.handle_shift(shift, intouch.DEFAULTS, now)
+    svc.handle_shift(shift, intouch.DEFAULTS, now + dt.timedelta(seconds=30))
+    assert svc.state["shifts"][shift["start"]]["status"] == "already"
+    assert sent == []                                                       # no "NOT booked on"
+    said = [r for r in intouch.read_audit() if r["action"] == "book_on"]
+    assert len(said) == 1 and said[0]["result"] == "already" and "booked on by hand" in said[0]["detail"]
+    # ... and the proof survives a later read that no longer shows it
+    kept, = intouch.merge_schedule([{"start": shift["start"], "end": shift["end"]}], True)
+    assert kept["on_site_seen"] == shift["on_site_seen"]
+
+
+@pytest.mark.parametrize("on_for,card", [("13 hr, 5 min", ""), ("soon", ""), ("-4 min", ""), (None, "Scheduled")])
+def test_anything_short_of_on_site_for_this_shift_is_no_proof(intouch, service, monkeypatch, on_for, card):
+    # An earlier shift never pinned out, a value that cannot be read, a shift about to start, a list
+    # card still "Scheduled": none says the owner is booked on for the shift that began 45 min ago.
+    svc, sent = service
+    start = _on_site_read(intouch, monkeypatch, on_for, card)
+    sched = intouch.refresh_schedule(intouch.DEFAULTS)
+    shift, = [s for s in sched if s["start"] == start.isoformat(timespec="minutes")]
+    assert "on_site_seen" not in shift
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: pytest.fail("its window is closed"))
+    sent.clear()
+    svc.handle_shift(shift, intouch.DEFAULTS, start + dt.timedelta(minutes=46))
+    assert svc.state["shifts"][shift["start"]]["status"] == "missed"
+    assert sent == ["NOT booked on ✖"]
+
+
+def test_only_the_card_that_says_on_site_is_stamped(intouch):
+    a, b = intouch.parse_shifts(SUN_READ, dt.date(2026, 11, 22))           # 07:00 "On Site", 19:30 "Scheduled"
+    assert a["start"] == "2026-11-22T07:00" and a.get("on_site_seen")
+    assert b["start"] == "2026-11-22T19:30" and "on_site_seen" not in b
+    near = ["TODAY", "Example Site", "Not On Site", "Sun 08:00 - 09:00", "On Site", "Example Site", "Scheduled",
+            "Sun 10:00 - 11:00"]
+    assert not any("on_site_seen" in s for s in intouch.parse_shifts(near, dt.date(2026, 11, 22)))
+    assert intouch._time_on_site_in(["TIME ON SITE", "-15 min"]) == dt.timedelta(minutes=-15)
+
+
+def test_on_site_screen_stamps_only_the_shift_it_is_counting_from(intouch, service, monkeypatch):
+    # Two events half an hour apart; InTouch is On Site for the first. The Calendar walk takes
+    # twelve minutes -- the fit is still made for the moment TIME ON SITE was read.
+    svc, sent = service
+    real = dt.datetime.now().replace(second=0, microsecond=0)
+    first, second = real - dt.timedelta(minutes=50), real - dt.timedelta(minutes=20)
+    clock = {"t": real}
+
+    class Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock["t"]
+    monkeypatch.setattr(intouch.dt, "datetime", Clock)
+    texts = ["On Site", "Short Term Events", "1 Example Street", "TIME ON SITE", "50 min", "DURATION", "30 min"]
+    monkeypatch.setattr(intouch, "read_shift_list", lambda cfg, pages=1: (texts, []))
+
+    def calendar(cfg):
+        clock["t"] = real + dt.timedelta(minutes=12)
+        return [{"start": x.isoformat(timespec="minutes"), "end": None} for x in (first, second)]
+    monkeypatch.setattr(intouch, "read_calendar_shifts", calendar)
+    monkeypatch.setattr(intouch.phone, "shell", lambda cmd, timeout=30: "")
+    by_start = {s["start"]: s for s in intouch.refresh_schedule(intouch.DEFAULTS)}
+    a, b = by_start[first.isoformat(timespec="minutes")], by_start[second.isoformat(timespec="minutes")]
+    assert a.get("on_site_seen") and "on_site_seen" not in b
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: pytest.fail("both windows are closed"))
+    sent.clear()
+    for shift in (a, b):
+        svc.handle_shift(shift, intouch.DEFAULTS, real + dt.timedelta(minutes=13))
+    assert svc.state["shifts"][a["start"]]["status"] == "already"
+    assert svc.state["shifts"][b["start"]]["status"] == "missed" and sent == ["NOT booked on ✖"]
+
+
+def test_a_calendar_card_can_carry_the_on_site_proof(intouch, service, monkeypatch):
+    start = (dt.datetime.now() - dt.timedelta(minutes=45)).replace(second=0, microsecond=0)
+    key = start.isoformat(timespec="minutes")
+    monkeypatch.setattr(intouch, "read_shift_list",
+                        lambda cfg, pages=1: (["Shift List", f"{start:%A %d %B %Y}", "Example Site", "Scheduled",
+                                               f"{start:%a %H:%M}", "12 hr"], []))
+    monkeypatch.setattr(intouch, "read_calendar_shifts",
+                        lambda cfg: [{"start": key, "end": None, "on_site_seen": "2026-12-22T13:04"}])
+    monkeypatch.setattr(intouch.phone, "shell", lambda cmd, timeout=30: "")
+    shift, = [s for s in intouch.refresh_schedule(intouch.DEFAULTS) if s["start"] == key]
+    assert shift["on_site_seen"] == "2026-12-22T13:04"
+
+
+def test_the_proof_stays_with_its_own_shift_and_never_replaces_a_book_on(intouch, service, monkeypatch):
+    svc, sent = service
+    now = dt.datetime(2026, 12, 22, 13, 4)
+    intouch.merge_schedule([{"start": "2026-12-22T07:00", "end": None, "on_site_seen": "2026-12-22T13:04"},
+                            {"start": "2026-12-22T19:00", "end": None}], True, now=now)
+    a, b = intouch.merge_schedule([{"start": "2026-12-22T07:00", "end": None},
+                                   {"start": "2026-12-22T19:00", "end": None}], True, now=now)
+    assert a["on_site_seen"] == "2026-12-22T13:04" and "on_site_seen" not in b
+    # A stamped shift whose window is still open is booked on like any other ...
+    calls = []
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: (calls.append(1), ("no_gps", "not on site"))[1])
+    early = {"start": "2026-12-22T14:00", "end": None, "on_site_seen": "2026-12-22T13:35"}
+    t = dt.datetime(2026, 12, 22, 13, 40)
+    while t <= dt.datetime(2026, 12, 22, 14, 16):
+        svc.handle_shift(early, intouch.DEFAULTS, t)
+        t += dt.timedelta(seconds=30)
+    assert len(calls) > 10
+    # ... and a proof older than my own failed looks at InTouch does not silence the alarm.
+    assert svc.state["shifts"][early["start"]]["status"] == "missed" and sent[-1] == "NOT booked on ✖"
+
+
+def test_proof_from_the_read_right_after_the_window_ends_the_retrying_notice(intouch, service, monkeypatch):
+    svc, sent = service
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: ("no_gps", "not on site"))
+    shift = {"start": "2026-12-22T13:00", "end": None}
+    t = dt.datetime(2026, 12, 22, 12, 45)
+    while t <= dt.datetime(2026, 12, 22, 13, 15):
+        svc.handle_shift(shift, intouch.DEFAULTS, t)
+        t += dt.timedelta(seconds=30)
+    shift["on_site_seen"] = "2026-12-22T13:16"                              # the 13:00 read, held until the close
+    svc.handle_shift(shift, intouch.DEFAULTS, dt.datetime(2026, 12, 22, 13, 16, 30))
+    assert svc.state["shifts"][shift["start"]]["status"] == "already"
+    assert sent[-1] == "Booked on ✔" and "NOT booked on ✖" not in sent
+
+
+def test_a_future_card_is_never_taken_as_on_site(intouch):
+    today = dt.date(2026, 12, 22)
+    texts = ["TODAY", "Example Site", "On Site", "Tue 07:00 - 19:00", "TOMORROW", "Example Site", "On Site",
+             "Wed 07:00 - 19:00", "Example Site", "Scheduled", "Wed 20:00 - 23:00"]
+    a, b, c = intouch.parse_shifts(texts, today)
+    assert a.get("on_site_seen") and "on_site_seen" not in b and "on_site_seen" not in c
+
+
+def test_shift_first_seen_late_and_not_on_site_still_alarms(intouch, service, monkeypatch):
+    svc, sent = service
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: pytest.fail("not in the window"))
+    listed = {"start": "2026-12-22T07:00", "end": "2026-12-22T19:00"}       # on the Shift List, not booked on
+    manual = {"start": "2026-12-22T10:00", "end": None, "source": "manual"}
+    for shift in (listed, manual):
+        svc.handle_shift(shift, intouch.DEFAULTS, dt.datetime(2026, 12, 22, 10, 40))
+        assert svc.state["shifts"][shift["start"]]["status"] == "missed"
+    assert sent == ["NOT booked on ✖", "NOT booked on ✖"]
+
+
+def test_a_shift_the_morning_read_shows_inside_its_window_is_booked(intouch, reads, monkeypatch):
+    svc, sent, _, _, _ = reads
+    svc.startup_pending = False
+    shift = {"start": "2026-12-22T07:00", "end": "2026-12-22T19:00"}
+    clock = {"t": None}
+    monkeypatch.setattr(intouch, "refresh_schedule",
+                        lambda cfg: intouch.merge_schedule([dict(shift)], True, now=clock["t"]))
+    booked = []
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: (booked.append(clock["t"]), ("booked", "ok"))[1])
+    _run(svc, clock, dt.datetime(2026, 12, 22, 7, 0), dt.datetime(2026, 12, 22, 7, 5))   # unknown until the 07:00 read
+    assert len(booked) == 1 and svc.state["shifts"][shift["start"]]["status"] == "booked"
+    assert "NOT booked on ✖" not in sent
+
+
+def test_one_broken_schedule_entry_does_not_stop_the_others(intouch, reads, monkeypatch):
+    svc, sent, _, _, _ = reads
+    svc.startup_pending = False
+    intouch.save_json(intouch.SCHEDULE_FILE, [{"end": None}, {"start": None}, "junk",
+                                              {"start": "2026-12-22T13:20", "end": None}])
+    monkeypatch.setattr(intouch, "refresh_schedule", lambda cfg: pytest.fail("no read inside a window"))
+    booked = []
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: (booked.append(shift["start"]), ("booked", "ok"))[1])
+    svc.tick(dt.datetime(2026, 12, 22, 13, 10))
+    assert booked == ["2026-12-22T13:20"]
+
+
+def test_old_schedule_entries_are_left_alone_when_no_read_has_worked_for_days(intouch, reads, monkeypatch):
+    svc, sent, _, _, _ = reads
+    svc.startup_pending = False
+    intouch.save_json(intouch.SCHEDULE_FILE, [{"start": "2026-12-19T07:00", "end": "2026-12-19T19:00"}])
+    svc.state["shifts"]["2026-12-19T07:00"] = {"status": "booked", "attempts": 1}
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", lambda: "locked")   # every read is postponed
+    clock = {"t": None}
+    _run(svc, clock, dt.datetime(2026, 12, 22, 6, 55), dt.datetime(2026, 12, 22, 7, 10))
+    assert svc.state["shifts"] == {} and sent == []
+    assert [r for r in intouch.read_audit() if r["action"] == "book_on"] == []
+
+
+def test_hard_buzz_when_the_phone_needs_the_owner(intouch, service, monkeypatch):
+    svc, sent = service
+    buzzed = []
+    monkeypatch.setattr(intouch, "buzz_hard", lambda cfg: buzzed.append(1))
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: ("locked", "phone is locked"))
+    shift = {"start": "2026-12-19T10:30", "end": None}
+    t = dt.datetime(2026, 12, 19, 10, 15)
+    while t <= dt.datetime(2026, 12, 19, 10, 44):
+        svc.handle_shift(shift, intouch.DEFAULTS, t)
+        t += dt.timedelta(seconds=20)
+    assert sent.count("Unlock your phone") == len(buzzed) == 5              # with every alert, 6 min apart
+    buzzed.clear()
+    gps = {"start": "2026-12-23T07:00", "end": None}
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: ("no_gps", "not on site"))
+    svc.handle_shift(gps, intouch.DEFAULTS, dt.datetime(2026, 12, 23, 6, 46))
+    assert buzzed == []                                                     # nothing the owner can do faster
+
+
+def test_link_down_is_said_once_with_a_buzz_even_after_another_error(intouch, service, monkeypatch):
+    svc, sent = service
+    buzzed = []
+    monkeypatch.setattr(intouch, "buzz_hard", lambda cfg: buzzed.append(1))
+    link = {"up": True}
+    monkeypatch.setattr(svc, "link", lambda cfg, force=False: link["up"])
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: ("error", "adb timed out: shell dumpsys window"))
+    shift = {"start": "2026-12-22T07:00", "end": None}
+    t = dt.datetime(2026, 12, 22, 6, 45)
+    svc.handle_shift(shift, intouch.DEFAULTS, t)                            # the link dies during attempt 1
+    assert sent.count("Auto book-on problem") == 1 and buzzed == []
+    link["up"] = False
+    while t <= dt.datetime(2026, 12, 22, 7, 14):
+        t += dt.timedelta(seconds=30)
+        svc.handle_shift(shift, intouch.DEFAULTS, t)
+    assert sent.count("Auto book-on problem") == 2 and buzzed == [1]        # told to book on by hand, once
+
+
+def test_losing_the_link_during_the_unlock_check_is_not_a_locked_phone(intouch, service, monkeypatch):
+    svc, sent = service
+    buzzed = []
+    monkeypatch.setattr(intouch, "buzz_hard", lambda cfg: buzzed.append(1))
+    monkeypatch.setattr(intouch, "_stop_ghost", lambda: None)
+    monkeypatch.setattr(intouch, "relock_if_we_unlocked", lambda: None)
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+    monkeypatch.setattr(intouch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(intouch, "_note_unlock_failure", lambda why: None)
+    monkeypatch.setattr(intouch.phone, "connect", lambda: None)
+
+    def dropped():
+        raise intouch.PhoneError("adb timed out: shell dumpsys window")
+    monkeypatch.setattr(intouch, "_ensure_awake_unlocked_once", dropped)
+    assert intouch.ensure_awake_unlocked() == "no_link"
+    shift = {"start": "2026-12-22T07:00", "end": None}
+    t = dt.datetime(2026, 12, 22, 6, 45)
+    for _ in range(3):                                                      # 06:45 .. 06:46 (a fourth is escalated)
+        svc.handle_shift(shift, intouch.DEFAULTS, t)
+        t += dt.timedelta(seconds=30)
+    st = svc.state["shifts"][shift["start"]]
+    assert st["last_outcome"] == "no_link" and st["attempts"] == 0          # looked again every tick, not counted
+    assert sent == ["InTouch book-on window open"] and buzzed == []         # nobody is told to unlock anything
+
+
+def test_a_window_of_lost_link_checks_is_not_silent(intouch, service, monkeypatch):
+    # `adb devices` still lists the phone but every shell call fails: link() says True, each unlock
+    # check says "no_link". After a few of those the owner is told, once, to book on by hand.
+    svc, sent = service
+    buzzed = []
+    monkeypatch.setattr(intouch, "buzz_hard", lambda cfg: buzzed.append(1))
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: ("no_link", "lost the link to the phone"))
+    shift = {"start": "2026-12-22T07:00", "end": None}
+    t = dt.datetime(2026, 12, 22, 6, 45)
+    said_at = None
+    while t <= dt.datetime(2026, 12, 22, 7, 16):
+        svc.handle_shift(shift, intouch.DEFAULTS, t)
+        if said_at is None and "Auto book-on problem" in sent:
+            said_at = t
+        t += dt.timedelta(seconds=30)
+    assert said_at == dt.datetime(2026, 12, 22, 6, 46, 30)                  # the fourth check in a row
+    assert sent.count("Auto book-on problem") == 1 and buzzed == [1]
+    assert sent[-1] == "NOT booked on ✖"
+
+    other = {"start": "2026-12-22T19:00", "end": None}                      # link trouble, then a different error
+    results = iter([("no_link", "lost the link")] * 4 + [("failed", "InTouch said: no")] * 40)
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: next(results))
+    sent.clear()
+    t = dt.datetime(2026, 12, 22, 18, 45)
+    while t <= dt.datetime(2026, 12, 22, 19, 0):
+        svc.handle_shift(other, intouch.DEFAULTS, t)
+        t += dt.timedelta(seconds=30)
+    assert sent.count("Auto book-on problem") == 2                          # both are said, each once
+
+    one_off = {"start": "2026-12-23T07:00", "end": None}                    # a single dropped check: silence
+    results = iter([("no_link", "lost the link")] * 3 + [("booked", "ok")])
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: next(results))
+    sent.clear(), buzzed.clear()
+    t = dt.datetime(2026, 12, 23, 6, 45)
+    for _ in range(6):
+        svc.handle_shift(one_off, intouch.DEFAULTS, t)
+        t += dt.timedelta(seconds=30)
+    assert sent == ["InTouch book-on window open", "Booked on ✔"] and buzzed == []
+
+
+def test_the_buzz_switch_is_a_known_setting(intouch, service, capsys):
+    assert intouch.DEFAULTS["buzz_when_stuck"] is True
+    assert intouch.main(["config", "buzz_when_stuck", "false"]) == 0
+    assert intouch.config()["buzz_when_stuck"] is False
+
+
+def test_buzz_hard_never_waits_never_raises_and_can_be_switched_off(intouch, monkeypatch):
+    started = []
+    monkeypatch.setattr(intouch.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(intouch.time, "sleep", lambda s: pytest.fail("the service must not wait for the buzz"))
+    monkeypatch.setattr(intouch.subprocess, "run", lambda *a, **k: pytest.fail("the service must not wait for the buzz"))
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda cmd, **k: started.append((cmd, k)))
+    intouch.buzz_hard({"buzz_when_stuck": False})
+    assert started == []
+    intouch.buzz_hard({})
+    (cmd, kw), = started
+    assert cmd[:2] == ["sh", "-c"] and cmd[2].count("timeout 8 termux-vibrate -f -d 900") == 3
+    assert kw["start_new_session"] and kw["stdin"] == intouch.subprocess.DEVNULL
+
+    def boom(cmd, **k):
+        raise OSError("no sh")
+    monkeypatch.setattr(intouch.subprocess, "Popen", boom)
+    monkeypatch.setattr(intouch, "log", lambda msg: (_ for _ in ()).throw(RuntimeError("log is broken too")))
+    intouch.buzz_hard({})                                                   # must not stop a book-on
+
+
+class _Done:
+    def __init__(self, out="", err="", code=0):
+        self.stdout, self.stderr, self.returncode = out, err, code
+
+
+@pytest.fixture
+def wifi_debug(intouch, monkeypatch):
+    clock = {"t": 1_000_000.0}
+    world = {"logs": [], "cmds": []}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    monkeypatch.setattr(intouch.time, "sleep", lambda s: None)
+    monkeypatch.setattr(intouch, "log", lambda msg: world["logs"].append(msg))
+    monkeypatch.setattr(intouch, "_WIFI_DEBUG", {"at": 0.0, "gap": 900.0, "said": ""})
+    monkeypatch.setattr(intouch, "_open_local_ports", lambda lo, hi, skip=frozenset(): [])
+    monkeypatch.setattr(intouch.phone, "connect", lambda: (_ for _ in ()).throw(intouch.PhoneError("refused")))
+    return clock, world
+
+
+@pytest.mark.parametrize("refusal", ["security", "missing"])
+def test_wireless_debugging_refused_by_android_is_said_once_and_left_alone(intouch, wifi_debug, monkeypatch, refusal):
+    # What Android 16's source says an app gets from `settings --user 0 ...` (not yet seen on the phone).
+    clock, world = wifi_debug
+
+    def run(cmd, **k):
+        world["cmds"].append(cmd)
+        if refusal == "missing":
+            raise FileNotFoundError("settings")
+        return _Done(err="Exception occurred while executing '--user':\njava.lang.SecurityException: You either "
+                         "need MANAGE_USERS, CREATE_USERS, or QUERY_USERS permission to: query user", code=255)
+    monkeypatch.setattr(intouch.subprocess, "run", run)
+    for _ in range(48):                                                       # twelve hours with the link down
+        assert intouch.reconnect_adb() is False
+        clock["t"] += 900
+    assert len(world["cmds"]) == 2 and all("get" in c for c in world["cmds"])   # asked every 6 h, never "put"
+    assert len(world["logs"]) == 1 and "has to be switched on by hand" in world["logs"][0]
+
+
+def test_wireless_debugging_is_switched_on_once_the_phone_is_on_approved_wifi(intouch, wifi_debug, monkeypatch):
+    clock, world = wifi_debug
+    phone_ = {"wifi": False, "value": "0", "puts": []}
+
+    def run(cmd, **k):
+        if "get" in cmd:
+            return _Done(out=phone_["value"] + "\n")
+        phone_["puts"].append(clock["t"])
+        if phone_["wifi"]:
+            phone_["value"] = "1"                                             # away from home Android flips it back
+        return _Done()
+    monkeypatch.setattr(intouch.subprocess, "run", run)
+    start = clock["t"]
+    for _ in range(4 * 60 * 2):                                               # four hours away, a try every 30 s
+        intouch.reconnect_adb()
+        clock["t"] += 30
+    gaps = [round((b - a) / 60) for a, b in zip([start] + phone_["puts"], phone_["puts"])]
+    assert gaps[:4] == [0, 30, 60, 60] and set(gaps[4:]) == {60}              # after 30 min, then hourly
+    assert sum("straight off again" in m for m in world["logs"]) == 1        # said once
+    phone_["wifi"] = True
+    clock["t"] += 3600
+    intouch.reconnect_adb()
+    assert phone_["value"] == "1" and world["logs"][-1] == "switched Wireless debugging back on"
+    n = len(phone_["puts"])
+    clock["t"] += 7200
+    intouch.reconnect_adb()
+    assert len(phone_["puts"]) == n                                           # already on: left alone
