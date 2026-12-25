@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib.util
+import queue
+import subprocess
 import sys
 from pathlib import Path
 
@@ -19,6 +21,60 @@ def intouch():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class _NoProc:
+    """Stands in for the `adb shell getevent` process. Like the real one it reports nothing until
+    something happens (``feed``) and goes on until it is killed -- or until the link drops (``end``)."""
+
+    def __init__(self, lines=(), ends=False):
+        self._q = queue.Queue()
+        for line in lines:
+            self._q.put(line)
+        if ends:
+            self._q.put(None)
+        self.stdout = iter(self._q.get, None)
+        self.killed = False
+
+    def feed(self, line):
+        self._q.put(line + "\n")
+
+    def end(self):
+        self._q.put(None)
+
+    def kill(self):
+        self.killed = True
+        self._q.put(None)
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def _until(cond, seconds=3.0):
+    """Wait (real time) for something another thread does."""
+    import time as real_time
+    end = real_time.monotonic() + seconds
+    while not cond() and real_time.monotonic() < end:
+        real_time.sleep(0.01)
+    return cond()
+
+
+REAL_SPAWN = {}
+
+
+@pytest.fixture(autouse=True)
+def no_real_phone(intouch, monkeypatch):
+    """No test may reach a real phone: on a PC with one plugged in the tests would drive it."""
+    def refuse(*args, **kw):
+        raise intouch.PhoneError("no phone in tests")
+    monkeypatch.setattr(intouch.phone, "adb", refuse)
+    REAL_SPAWN.setdefault("f", intouch._TouchWatch.__dict__["_spawn"])
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", staticmethod(lambda: _NoProc()))
+    monkeypatch.setattr(intouch, "_WATCH", None)
+    monkeypatch.setattr(intouch.phone, "INPUT_GUARD", None)
+    monkeypatch.setitem(intouch._DOWN_SEEN, "at", 0.0)
+    monkeypatch.setitem(intouch._DOWN_SEEN, "look", 0.0)
+    monkeypatch.setitem(intouch._HAND_LOCK, "next", 0.0)
 
 
 TODAY = dt.date(2026, 11, 19)
@@ -322,9 +378,9 @@ def reads(intouch, service, monkeypatch):
     monkeypatch.setattr(intouch, "CONFIG_FILE", intouch.STATE_DIR / "config.json")
     monkeypatch.setattr(intouch._Service, "link", lambda self, cfg, force=False: True)  # no real adb
     monkeypatch.setattr(intouch, "log", lambda msg: None)
-    monkeypatch.setattr(intouch, "user_is_busy", lambda cfg: False)
+    monkeypatch.setattr(intouch, "phone_is_down", lambda cfg: None)
     monkeypatch.setattr(intouch, "ensure_awake_unlocked", lambda: "ok")
-    monkeypatch.setattr(intouch, "relock_if_we_unlocked", lambda: None)
+    monkeypatch.setattr(intouch, "relock_if_we_unlocked", lambda home=True: None)
     calls = []
     outcome = {"fail": False}
 
@@ -1152,3 +1208,697 @@ def test_wireless_debugging_is_switched_on_once_the_phone_is_on_approved_wifi(in
     clock["t"] += 7200
     intouch.reconnect_adb()
     assert len(phone_["puts"]) == n                                           # already on: left alone
+
+
+# ---------------------------------------------------------------- reads wait until the phone is put down
+USING = "you're using the phone (I wait until its screen has been off for 2 min)"
+TOUCH = "/dev/input/event7: EV_ABS       ABS_MT_POSITION_X    00001a2b"
+
+
+def _rest(intouch, monkeypatch, awake, asleep_s=None, call=False):
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: call)
+    monkeypatch.setattr(intouch.phone, "rest_state", lambda: {"awake": awake, "asleep_s": asleep_s})
+    monkeypatch.setattr(intouch, "_ghost_pid", lambda: None)
+
+
+def test_a_lit_screen_always_means_wait_whatever_is_on_it(intouch, monkeypatch):
+    # 24 Dec 2026: reads started at 07:25 and 22:34 under the owner's fingers, because the home
+    # screen, the lock screen, InTouch and Termux counted as "not using the phone".
+    _rest(intouch, monkeypatch, awake=True)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: pytest.fail("what is in front does not matter"))
+    monkeypatch.setattr(intouch.phone, "screen_state", lambda: pytest.fail("nor does the lock screen"))
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+
+
+@pytest.mark.parametrize("asleep_s, goes", [(0.5, False), (119, False), (120, True), (3600, True)])
+def test_the_screen_must_have_been_off_for_two_minutes(intouch, monkeypatch, asleep_s, goes):
+    _rest(intouch, monkeypatch, awake=False, asleep_s=asleep_s)
+    assert (intouch.phone_is_down(intouch.DEFAULTS) is None) is goes
+
+
+def test_the_wait_is_a_setting_and_a_broken_setting_means_two_minutes(intouch, monkeypatch):
+    _rest(intouch, monkeypatch, awake=False, asleep_s=400)
+    assert intouch.phone_is_down(dict(intouch.DEFAULTS, read_idle_seconds=600)) is not None
+    assert intouch.phone_is_down(dict(intouch.DEFAULTS, read_idle_seconds=300)) is None
+    for broken in ("3 min", None, [], "", -5):
+        cfg = dict(intouch.DEFAULTS, read_idle_seconds=broken)             # e.g. `config read_idle_seconds "3 min"`
+        _rest(intouch, monkeypatch, awake=False, asleep_s=119)
+        assert intouch.phone_is_down(cfg) is not None or broken == -5
+        _rest(intouch, monkeypatch, awake=False, asleep_s=121)
+        assert intouch.phone_is_down(cfg) is None
+
+
+def test_a_call_a_prank_or_an_unreadable_phone_all_mean_wait(intouch, monkeypatch):
+    _rest(intouch, monkeypatch, awake=False, asleep_s=3600, call=True)
+    assert intouch.phone_is_down(intouch.DEFAULTS) == "call in progress"
+    _rest(intouch, monkeypatch, awake=False, asleep_s=3600)
+    monkeypatch.setattr(intouch, "_ghost_pid", lambda: 4242)
+    assert "prank" in intouch.phone_is_down(intouch.DEFAULTS)
+    _rest(intouch, monkeypatch, awake=False, asleep_s=3600)
+
+    def broken():
+        raise intouch.PhoneError("error: closed")
+    monkeypatch.setattr(intouch.phone, "rest_state", broken)                  # until Dec 2026 this meant "go"
+    assert "can't tell" in intouch.phone_is_down(intouch.DEFAULTS)
+
+
+def test_a_phone_that_gives_no_sleep_time_is_timed_by_the_service_itself(intouch, monkeypatch):
+    clock = {"t": 5000.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    _rest(intouch, monkeypatch, awake=False)
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING                   # first sight of a dark screen
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING                   # (the service looks once a minute)
+    clock["t"] += 59
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    clock["t"] += 1
+    assert intouch.phone_is_down(intouch.DEFAULTS) is None
+    clock["t"] += 60
+    _rest(intouch, monkeypatch, awake=True)                                    # picked up: the count starts again
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    _rest(intouch, monkeypatch, awake=False)
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+
+
+def test_a_dark_screen_seen_hours_ago_proves_nothing_now(intouch, monkeypatch):
+    # No sleep time from the phone. 07:00: dark, read at 07:02. Used all morning (nobody looks: no
+    # read is due), screen off at 12:59:50 -- the 13:00 look must not count the six hours.
+    clock = {"t": 7 * 3600.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    _rest(intouch, monkeypatch, awake=False)
+    for _ in range(2):
+        assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+        clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) is None
+    clock["t"] = 13 * 3600.0
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) is None
+
+
+def _not_first_start(svc):
+    svc.state["last_read_ok"] = "2026-11-19T19:00"
+    svc.startup_pending = False
+
+
+def _read_rows(intouch):
+    return [r["result"] for r in intouch.read_audit(1) if r["action"] == "read"]
+
+
+def test_a_read_waits_while_the_phone_is_in_use_and_starts_once_it_is_down(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    phone_ = {"why": USING, "looks": 0}
+
+    def is_down(cfg):
+        phone_["looks"] += 1
+        return phone_["why"]
+
+    def unlock():
+        assert phone_["why"] is None, "touched a phone that is in use"
+        return "ok"
+    monkeypatch.setattr(intouch, "phone_is_down", is_down)
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", unlock)
+    monkeypatch.setattr(intouch._TouchWatch, "start", lambda self: phone_["why"] is None or pytest.fail("no read: nothing to watch"))
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: "")
+    end = run(svc, dt.datetime(2026, 11, 20, 7, 0), 30)
+    assert calls == [] and phone_["looks"] == 30          # one quiet look a minute, not one in ten
+    assert _read_rows(intouch) == ["postponed"] and sent == []   # said once, no alarm
+    assert svc.state.get("read_fails", 0) == 0
+    phone_["why"] = None
+    run(svc, end, 2)
+    assert calls == [1]                                    # within a minute of the phone being put down
+
+
+def _watched_read(intouch, monkeypatch, calls, during):
+    """A read with the real touch watcher on a stand-in event stream. ``during(proc)`` is what happens
+    while InTouch is being read. Returns what the test can look at afterwards."""
+    seen = {"relocks": [], "to_phone": [], "procs": [], "armed": []}
+    monkeypatch.setattr(intouch, "relock_if_we_unlocked", lambda home=True: seen["relocks"].append(home))
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: (seen["to_phone"].append(a), "")[1])
+
+    def spawn():
+        seen["procs"].append(_NoProc())
+        return seen["procs"][-1]
+
+    def unlock():
+        seen["armed"].append((intouch._WATCH is not None, intouch.phone.INPUT_GUARD))
+        return "ok"
+
+    def refresh(cfg):
+        calls.append(1)
+        return during(seen["procs"][-1])
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", staticmethod(spawn))
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", unlock)
+    monkeypatch.setattr(intouch, "refresh_schedule", refresh)
+    return seen
+
+
+def _hand_arrives(intouch, proc):
+    """The owner touches the screen; the next thing the read wants to do is refused."""
+    proc.feed(TOUCH)
+    assert _until(lambda: intouch._WATCH.hit)
+    intouch.phone.shell("input keyevent 3")
+    pytest.fail("the read went on after the owner touched the screen")
+
+
+def test_a_touch_during_a_read_stops_it_at_once_and_is_not_a_failed_read(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    seen = _watched_read(intouch, monkeypatch, calls, lambda proc: _hand_arrives(intouch, proc))
+    end = run(svc, dt.datetime(2026, 11, 20, 7, 0), 9)
+    assert calls == [1]
+    assert not any(a[0] == "shell" and a[1].startswith("input") for a in seen["to_phone"])   # no HOME, no tap
+    assert seen["relocks"] == [False]                      # lock only if we unlocked; never HOME under a hand
+    assert seen["armed"] == [(True, intouch._hands_off_check)]   # already asking while the screen is woken and unlocked
+    assert svc.state.get("read_fails", 0) == 0 and sent == []
+    assert svc.state["takeovers"]["n"] == 0 and svc.state["read_stops"]["n"] == 1
+    assert intouch._WATCH is None and intouch.phone.INPUT_GUARD is None
+    assert seen["procs"][0].killed and ("shell", "pkill -f 'getevent -q[l]'") in seen["to_phone"]
+    assert _read_rows(intouch) == ["stopped"] and svc.state["last_postponed"] == "you picked the phone up"
+    run(svc, end, 3)
+    assert calls == [1, 1]                                 # tried again ten minutes later, not at once
+
+
+@pytest.mark.parametrize("ending", ["ok", "failed"])
+def test_every_read_lets_go_of_the_phone_and_the_watcher_when_it_ends(intouch, reads, monkeypatch, ending):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+
+    def during(proc):
+        assert intouch._WATCH is not None and intouch.phone.INPUT_GUARD is intouch._hands_off_check
+        if ending == "failed":
+            raise intouch.PhoneError("InTouch did not open")
+        return []
+    seen = _watched_read(intouch, monkeypatch, calls, during)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 1)
+    assert calls == [1] and _read_rows(intouch) == ([] if ending == "ok" else ["failed"])
+    assert svc.state.get("read_fails", 0) == (0 if ending == "ok" else 1)
+    assert intouch._WATCH is None and intouch.phone.INPUT_GUARD is None       # or the next book-on would be "stopped"
+    assert seen["procs"][0].killed and seen["relocks"] == [True]
+
+
+def test_losing_sight_of_the_screen_stops_the_read_like_a_touch(intouch, reads, monkeypatch):
+    # The link drops when a charger is pulled out -- which is when someone picks the phone up.
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+
+    def during(proc):
+        proc.end()                                          # the event stream ends by itself
+        assert _until(lambda: intouch._WATCH.dead)
+        intouch.screen()
+        pytest.fail("the read went on blind")
+    seen = _watched_read(intouch, monkeypatch, calls, during)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 1)
+    assert _read_rows(intouch) == ["stopped"] and seen["relocks"] == [False]
+    assert svc.state["last_postponed"] == intouch._TouchWatch.LOST and svc.state.get("read_fails", 0) == 0
+
+
+def test_a_read_does_not_start_when_touches_cannot_be_watched(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: "")
+
+    def no_adb():
+        raise OSError("adb is gone")
+
+    def unlock():
+        intouch.phone.shell("input keyevent 224")           # the first thing the unlock does: wake the screen
+        pytest.fail("woke a phone it cannot watch")
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", staticmethod(no_adb))
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", unlock)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 1)
+    assert calls == [] and _read_rows(intouch) == ["stopped"]
+    assert "takeovers" not in svc.state and svc.state["read_stops"]["n"] == 1
+
+
+def test_a_hand_during_the_wake_up_stops_before_anything_is_unlocked(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    seen = _watched_read(intouch, monkeypatch, calls, lambda proc: pytest.fail("unlocked and read anyway"))
+
+    def unlock():
+        proc = seen["procs"][-1]
+        proc.feed("/dev/input/event3: EV_KEY       KEY_POWER            DOWN")
+        assert _until(lambda: intouch._WATCH.hit)
+        intouch.phone.shell("wm dismiss-keyguard")          # the next step towards the PIN pad
+        pytest.fail("went on to the PIN pad")
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", unlock)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 1)
+    assert calls == [] and _read_rows(intouch) == ["stopped"]
+    assert not any(a[1].startswith(("input", "wm")) for a in seen["to_phone"] if a[0] == "shell")
+    assert any("power button" in r["detail"] for r in intouch.read_audit(1))
+
+
+def test_the_owner_switching_the_screen_off_is_a_stop_not_a_failed_read(intouch, reads, monkeypatch):
+    # The power key during a look that asks nobody (a screenshot, the lock-screen check) surfaces
+    # as an ordinary "the screen went off" error.
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+
+    def during(proc):
+        proc.feed("/dev/input/event3: EV_KEY       KEY_POWER            DOWN")
+        assert _until(lambda: intouch._WATCH.hit)
+        raise intouch.PhoneError("The phone locked itself during the job.")
+    _watched_read(intouch, monkeypatch, calls, during)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 1)
+    assert _read_rows(intouch) == ["stopped"] and svc.state.get("read_fails", 0) == 0
+    assert svc.state["takeovers"]["n"] == 0 and svc.state["read_stops"]["n"] == 1
+
+
+def test_a_hand_during_the_calendar_walk_is_not_booked_as_a_calendar_failure(intouch, service, monkeypatch):
+    _on_site_read(intouch, monkeypatch, card="Scheduled")
+    watch = intouch._TouchWatch()
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    fails = []
+    monkeypatch.setattr(intouch, "_calendar_fails", lambda reset=False: fails.append(reset) or 0)
+
+    def calendar(cfg):
+        watch.hit = "the power button was pressed"
+        raise intouch.PhoneError("Calendar read stopped: the screen went off")
+    monkeypatch.setattr(intouch, "read_calendar_shifts", calendar)
+    with pytest.raises(intouch.HandsOff):
+        intouch.refresh_schedule(intouch.DEFAULTS)
+    assert fails == [] and not intouch.SCHEDULE_FILE.exists()                 # nothing counted, nothing saved
+
+
+def test_a_phone_that_keeps_being_picked_up_is_left_alone_for_the_day(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    _watched_read(intouch, monkeypatch, calls, lambda proc: _hand_arrives(intouch, proc))
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 17 * 60 - 1)                   # to 23:59
+    assert len(calls) == intouch.MAX_READ_STOPS_PER_DAY == 6
+    assert any("next try tomorrow" in r["detail"] for r in intouch.read_audit(1))
+    # the limit is also reached when the screen could not be watched: it must not blame the owner alone
+    assert svc.state["last_postponed"].startswith("6 shift checks were stopped today (the phone was picked up, or I could not")
+    assert not any("Couldn't read" in t for t in sent)
+    run(svc, dt.datetime(2026, 11, 21, 7, 0), 1)
+    assert len(calls) == 7
+
+
+def test_a_touch_in_the_last_moment_of_a_finished_read_keeps_the_read(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+
+    def during(proc):
+        proc.feed(TOUCH)                                     # everything was read; only "go home" is left
+        assert _until(lambda: intouch._WATCH.hit)
+        return []
+    seen = _watched_read(intouch, monkeypatch, calls, during)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 2)
+    assert calls == [1] and svc.state["last_read_ok"] == "2026-11-20T07:00"
+    assert seen["relocks"] == [False]
+
+
+def test_going_home_after_a_read_is_skipped_when_a_hand_is_on_the_phone(intouch, service, monkeypatch):
+    real_shell = intouch.phone.shell
+    start = _on_site_read(intouch, monkeypatch, card="Scheduled")
+    monkeypatch.setattr(intouch.phone, "shell", real_shell)
+    to_phone = []
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: (to_phone.append(a), "")[1])
+    watch = intouch._TouchWatch()
+    watch.hit = "the screen was touched"
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    monkeypatch.setattr(intouch.phone, "INPUT_GUARD", intouch._hands_off_check)
+    sched = intouch.refresh_schedule(intouch.DEFAULTS)
+    assert any(s["start"] == start.isoformat(timespec="minutes") for s in sched)    # what was read is kept
+    assert to_phone == []                                                            # and HOME is not pressed
+
+
+def test_a_book_on_never_asks_whether_the_phone_is_in_use(intouch, service, monkeypatch):
+    svc, sent = service
+    shift = {"start": "2026-11-20T08:00", "end": "2026-11-20T12:00"}
+    intouch.save_json(intouch.SCHEDULE_FILE, [shift])
+    _not_first_start(svc)
+    svc.state["checks"] = {"2026-11-20 07:00": "ok"}
+    monkeypatch.setattr(intouch, "phone_is_down", lambda cfg: pytest.fail("a book-on does not wait for the owner"))
+    monkeypatch.setattr(intouch._TouchWatch, "start", lambda self: pytest.fail("a book-on is not stopped by a touch"))
+    monkeypatch.setattr(intouch, "retry_relock", lambda: None)
+    monkeypatch.setattr(intouch, "close_what_the_ghost_left_open", lambda: None)
+    monkeypatch.setattr(intouch, "resume_unlock_if_user_unlocked", lambda: None)
+    booked = []
+
+    def book(cfg, shift=None):
+        booked.append((intouch.phone.INPUT_GUARD, intouch._WATCH))
+        return "booked", "InTouch shows the On Site screen"
+    monkeypatch.setattr(intouch, "book_on_once", book)
+    svc.tick(dt.datetime(2026, 11, 20, 7, 50))
+    assert booked == [(None, None)]
+
+
+def _stale(svc, hours, now, why=USING):
+    svc.state["last_read_ok"] = (now - dt.timedelta(hours=hours)).isoformat(timespec="minutes")
+    svc.state["last_postponed"] = why
+
+
+@pytest.mark.parametrize("hours, warned", [(10, False), (29, False), (31, True)])
+def test_a_schedule_nobody_could_read_for_30_hours_is_reported(intouch, service, monkeypatch, hours, warned):
+    svc, sent = service
+    now = dt.datetime(2026, 11, 20, 14, 0)
+    _stale(svc, hours, now)
+    for _ in range(3):
+        svc.warn_if_schedule_is_stale(intouch.DEFAULTS, now, True)
+    assert len(sent) == (1 if warned else 0)
+    if warned:
+        svc.warn_if_schedule_is_stale(intouch.DEFAULTS, now + dt.timedelta(hours=23), True)
+        assert len(sent) == 1                                                  # once in 24 hours, by the clock
+        svc.warn_if_schedule_is_stale(intouch.DEFAULTS, now + dt.timedelta(hours=24), True)
+        assert len(sent) == 2
+
+
+def test_the_stale_warning_never_comes_at_night_and_goes_away_after_a_read(intouch, reads, monkeypatch):
+    # Last good read 19:00 on the 19th; on the 20th the phone is never put down.
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    texts, removed = [], []
+    monkeypatch.setattr(intouch, "notify", lambda title, text, nid="": (sent.append(title), texts.append(text)))
+    monkeypatch.setattr(intouch, "_unnotify", lambda nid: removed.append(nid))
+    monkeypatch.setattr(intouch, "phone_is_down", lambda cfg: USING)
+    at = []
+    t = dt.datetime(2026, 11, 20, 0, 0)
+    while t < dt.datetime(2026, 11, 22, 12, 0):             # two and a half days, a tick every 30 s
+        n = len(sent)
+        svc.tick(t)
+        if len(sent) > n:
+            at.append(t)
+        t += dt.timedelta(seconds=30)
+    assert at == [dt.datetime(2026, 11, 21, 7, 0), dt.datetime(2026, 11, 22, 7, 0)]   # not 01:00, not midnight
+    assert sent == ["Shifts not checked since 11-19 19:00"] * 2 and "Waiting because: you're using the phone" in texts[0]
+    assert calls == [] and removed == []
+    monkeypatch.setattr(intouch, "phone_is_down", lambda cfg: None)
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: "")
+    svc.tick(t)
+    assert calls == [1] and removed == ["intouch-stale"] and "stale_warned_at" not in svc.state
+
+
+def test_a_first_start_that_can_never_read_is_reported_too(intouch, reads, monkeypatch):
+    # No unlock PIN saved: under the new rule a read only starts on a phone that lies locked.
+    svc, sent, calls, _, run = reads
+    texts = []
+    monkeypatch.setattr(intouch, "notify", lambda title, text, nid="": (sent.append(title), texts.append(text)))
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", lambda: "locked")
+    monkeypatch.setattr(intouch.phone, "unlock_paused", lambda: False)
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: "")
+    run(svc, dt.datetime(2026, 11, 20, 9, 0), 29 * 60)
+    assert sent == [] and svc.state["read_wait_since"] == "2026-11-20T09:00"
+    run(svc, dt.datetime(2026, 11, 21, 14, 0), 2 * 60)
+    assert sent == ["Shifts not checked yet"] and calls == []
+    assert "phone.py set-unlock-pin" in texts[0] and "nothing is booked on" in texts[0]
+
+
+def test_a_first_start_that_cannot_read_is_not_reported_in_the_night(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    monkeypatch.setattr(intouch, "phone_is_down", lambda cfg: USING)
+    run(svc, dt.datetime(2026, 11, 20, 21, 0), 1)            # first start in the evening, the phone never put down
+    assert svc.state["read_wait_since"] == "2026-11-20T21:00" and sent == []
+    run(svc, dt.datetime(2026, 11, 22, 3, 0), 1)             # 30 hours later it is 03:00
+    assert sent == []                                        # no sound in the night
+    run(svc, dt.datetime(2026, 11, 22, 7, 0), 1)             # the day's first check time
+    assert sent == ["Shifts not checked yet"] and calls == []
+
+
+def test_the_stale_warning_knows_whether_shifts_are_saved_and_waits_behind_a_book_on(intouch, service, monkeypatch):
+    # No read has ever worked, but the owner added a shift by hand: it IS booked on. And a 07:00
+    # check time inside a book-on window: the book-on attempt goes first, the notification after.
+    svc, sent = service
+    order, texts = [], []
+    monkeypatch.setattr(intouch, "notify", lambda title, text, nid="": (order.append(title), texts.append(text)))
+    monkeypatch.setattr(intouch, "book_on_once", lambda cfg, shift=None: (order.append("book-on"), ("booked", "ok"))[1])
+    for name in ("retry_relock", "close_what_the_ghost_left_open", "resume_unlock_if_user_unlocked"):
+        monkeypatch.setattr(intouch, name, lambda: None)
+    intouch.save_json(intouch.SCHEDULE_FILE, [{"start": "2026-11-20T07:00", "end": "2026-11-20T19:00"},
+                                              {"start": "2026-11-21T07:00", "end": "2026-11-21T19:00"}])
+    svc.startup_pending = False
+    svc.state["read_wait_since"] = "2026-11-18T09:00"
+    svc.state["last_postponed"] = "phone locked"
+    svc.tick(dt.datetime(2026, 11, 20, 7, 0))
+    assert order.index("book-on") < order.index("Shifts not checked yet") == len(order) - 1
+    assert "Saved shifts are still booked on." in texts[-1] and "nothing is booked on" not in texts[-1]
+
+
+def test_no_stale_warning_while_no_read_is_waiting(intouch, service):
+    # Back after two days switched off, at 06:00: the 07:00 read has not even been due yet.
+    svc, sent = service
+    _stale(svc, 35, dt.datetime(2026, 11, 20, 6, 0), why="")
+    svc.warn_if_schedule_is_stale(intouch.DEFAULTS, dt.datetime(2026, 11, 20, 6, 0), False)
+    assert sent == []
+    broken = dict(intouch.DEFAULTS, read_idle_seconds="oops")                  # a damaged setting must not silence it
+    svc.warn_if_schedule_is_stale(broken, dt.datetime(2026, 11, 20, 7, 0), True)
+    assert sent == ["Shifts not checked since 11-18 19:00"]
+
+
+@pytest.mark.parametrize("line, hit", [
+    (TOUCH, "the screen was touched"),
+    ("/dev/input/event7: EV_KEY       BTN_TOUCH            DOWN", "the screen was touched"),
+    ("/dev/input/event3: EV_KEY       KEY_POWER            DOWN", "the power button was pressed"),
+    ("/dev/input/event7: EV_KEY       BTN_TOUCH            UP", ""),
+    ("/dev/input/event7: EV_ABS       ABS_MT_TRACKING_ID   ffffffff", ""),
+    ("/dev/input/event3: EV_KEY       KEY_POWER            UP", ""),
+    ("/dev/input/event0: EV_KEY       KEY_VOLUMEUP         DOWN", ""),      # the prank gesture is not "my phone"
+    ("/dev/input/event5: EV_ABS       ABS_DISTANCE         00000001", ""),
+    ("/dev/input/event7: EV_SYN       SYN_REPORT           00000000", ""),
+])
+def test_only_a_real_touch_or_the_power_key_counts_as_a_hand(intouch, line, hit):
+    watch = intouch._TouchWatch()
+    watch._read(_NoProc([line + "\n"], ends=True))
+    assert watch.hit == hit
+    assert watch.dead and watch.reason() == (hit or watch.LOST)                # the stream ended by itself
+
+
+def test_the_touch_watcher_listens_with_its_own_command_and_cleans_up_only_that(intouch, monkeypatch):
+    argv = []
+    monkeypatch.setattr(intouch.phone, "_adb_bin", lambda: "adb")
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda cmd, **kw: (argv.append(cmd), _NoProc())[1])
+    REAL_SPAWN["f"].__func__()
+    assert argv[0][:1] == ["adb"] and argv[0][-3:] == ["shell", "getevent", "-ql"]   # "-ql": the prank's runs "-lq"
+    proc, to_phone = _NoProc(), []
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", staticmethod(lambda: proc))
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: (to_phone.append(a), "")[1])
+    watch = intouch._TouchWatch()
+    watch.start()
+    proc.feed(TOUCH)
+    assert _until(lambda: watch.hit)                                           # the reader thread really runs
+    watch.stop()
+    assert proc.killed and to_phone == [("shell", "pkill -f 'getevent -q[l]'")]
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: pytest.fail("nothing to clean up"))
+    watch.stop()
+
+
+def test_a_watcher_that_cannot_start_counts_as_not_seeing(intouch, monkeypatch):
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+
+    def no_adb():
+        raise OSError("adb is gone")
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", staticmethod(no_adb))
+    watch = intouch._TouchWatch()
+    watch.start()
+    assert watch.hit == "" and watch.proc is None and watch.reason() == watch.LOST
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    with pytest.raises(intouch.HandsOff):
+        intouch._hands_off_check()
+    watch.stop()
+
+
+def test_looking_at_the_screen_is_refused_once_a_hand_is_on_the_phone(intouch, monkeypatch):
+    monkeypatch.setattr(intouch.phone, "dump_screen", lambda: pytest.fail("looked anyway"))
+    watch = intouch._TouchWatch()
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    watch.hit = "the power button was pressed"
+    with pytest.raises(intouch.HandsOff):
+        intouch.screen()
+    assert not issubclass(intouch.HandsOff, intouch.PhoneError)                # PhoneErrors are retried: this is not
+
+
+class _SlowAnswer:
+    """The AI command: no answer for a few seconds, then a JSON list."""
+
+    def __init__(self, waits, answer):
+        self.waits, self.answer, self.killed = waits, answer, False
+
+    def communicate(self, timeout=None):
+        if self.waits:
+            self.waits -= 1
+            raise subprocess.TimeoutExpired("ai", timeout)
+        return self.answer, ""
+
+    def kill(self):
+        self.killed = True
+
+
+def test_a_phone_we_unlocked_is_locked_at_once_if_picked_up_while_the_ai_answers(intouch, monkeypatch):
+    # The AI call takes up to three minutes and needs nothing from the screen.
+    proc = _SlowAnswer(3, '[{"start": "2026-11-21T07:00", "end": null}]')
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda cmd, **kw: proc)
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+    monkeypatch.setattr(intouch, "audit", lambda *a, **k: None)
+    locked, shells = [], []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(intouch.phone.INPUT_GUARD), True)[1])
+    monkeypatch.setattr(intouch.phone, "shell", lambda cmd, timeout=30: shells.append(cmd) or "")
+    watch = intouch._TouchWatch()
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    monkeypatch.setattr(intouch.phone, "INPUT_GUARD", intouch._hands_off_check)
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    watch.hit = "the screen was touched"
+    found = intouch.ai_extract(["Shift List", "something unreadable"], dict(intouch.DEFAULTS, ai_command="ai"))
+    assert [s["start"] for s in found] == ["2026-11-21T07:00"]                 # the answer is still used
+    assert locked == [None] and shells == []                                   # locked once, no HOME, guard out of the way
+    assert intouch.phone.INPUT_GUARD is intouch._hands_off_check and intouch._UNLOCKED_BY_US is False
+
+
+def test_an_ai_that_never_answers_is_given_up_on(intouch, monkeypatch):
+    proc = _SlowAnswer(10 ** 6, "")
+    clock = {"t": 0.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock.__setitem__("t", clock["t"] + 1) or clock["t"])
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda cmd, **kw: proc)
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+    assert intouch.ai_extract(["x"], dict(intouch.DEFAULTS, ai_command="ai")) == [] and proc.killed
+    assert 150 <= clock["t"] <= 200                          # three minutes, not five hours: book-on waits behind it
+
+
+def test_a_phone_we_unlocked_can_still_be_locked_when_a_hand_arrives_at_the_end_of_a_read(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+
+    def during(proc):
+        proc.feed(TOUCH)                                     # everything was read; then a hand
+        assert _until(lambda: intouch._WATCH.hit)
+        return []
+    seen = _watched_read(intouch, monkeypatch, calls, during)
+    locked = []
+
+    def relock(home=True):
+        intouch.phone.shell("input keyevent 223")           # what locking sends: it must not be refused
+        locked.append(home)
+    monkeypatch.setattr(intouch, "relock_if_we_unlocked", relock)
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 1)
+    assert locked == [False] and ("shell", "input keyevent 223") in seen["to_phone"]
+    assert svc.state["last_read_ok"] == "2026-11-20T07:00"
+
+
+def test_a_lit_screen_never_counts_towards_the_two_minutes(intouch, monkeypatch):
+    # No sleep time from the phone, so the service times the dark screen itself.
+    clock = {"t": 5000.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    _rest(intouch, monkeypatch, awake=False)
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING                   # dark, first sight
+    _rest(intouch, monkeypatch, awake=True)                                    # picked up and used for three minutes
+    for _ in range(3):
+        clock["t"] += 60
+        assert intouch.phone_is_down(intouch.DEFAULTS) == USING               # lit is never "down", however long
+    _rest(intouch, monkeypatch, awake=False)
+    clock["t"] += 5                                                            # put down five seconds ago
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING                   # the dark seen 3 min ago does not count
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) is None
+
+
+def test_only_a_read_waiting_for_the_phone_to_be_put_down_looks_again_in_a_minute(intouch, reads, monkeypatch):
+    svc, sent, calls, _, run = reads
+    _not_first_start(svc)
+    monkeypatch.setattr(intouch.phone, "adb", lambda *a, **k: "")
+    monkeypatch.setattr(intouch.phone, "unlock_paused", lambda: False)
+    phone_ = {"why": USING, "wakes": 0}
+
+    def unlock():
+        phone_["wakes"] += 1
+        return "locked"                                       # down, but locked and no PIN saved
+    monkeypatch.setattr(intouch, "phone_is_down", lambda cfg: phone_["why"])
+    monkeypatch.setattr(intouch, "ensure_awake_unlocked", unlock)
+    end = run(svc, dt.datetime(2026, 11, 20, 7, 0), 3)       # in use: a quiet look a minute
+    assert phone_["wakes"] == 0
+    phone_["why"] = None
+    run(svc, end, 30)
+    assert phone_["wakes"] == 3 and calls == []              # 07:03, 07:13, 07:23 -- not once a minute
+
+
+def test_a_dark_screen_seen_before_a_gap_in_looking_proves_nothing(intouch, monkeypatch):
+    # No sleep time from the phone. 22:00: dark, the read waits. Then nobody looks for hours (link
+    # lost, the day's stop limit, a book-on window). The next look must start counting again.
+    clock = {"t": 22 * 3600.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock["t"])
+    _rest(intouch, monkeypatch, awake=False)
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    clock["t"] += 8 * 3600
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING                   # not "dark for eight hours"
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) == USING
+    clock["t"] += 60
+    assert intouch.phone_is_down(intouch.DEFAULTS) is None
+
+
+def test_the_stale_warning_stays_when_the_reads_are_given_up_on(intouch, reads, monkeypatch):
+    svc, sent, calls, outcome, run = reads
+    _not_first_start(svc)
+    removed = []
+    monkeypatch.setattr(intouch, "_unnotify", lambda nid: removed.append(nid))
+    svc.state["stale_warned_at"] = dt.datetime(2026, 11, 20, 6, 0).timestamp()
+    outcome["fail"] = True
+    run(svc, dt.datetime(2026, 11, 20, 7, 0), 60)            # 07:00, 07:10, 07:30 fail: given up until 13:00
+    assert len(calls) == 3 and removed == [] and "stale_warned_at" in svc.state
+
+
+def test_the_stale_notice_is_removed_by_its_own_id(intouch, monkeypatch):
+    ran = []
+    monkeypatch.setattr(intouch.shutil, "which", lambda name: "/bin/" + name)
+    monkeypatch.setattr(intouch.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    intouch._unnotify("intouch-stale")
+    assert ran == [["termux-notification-remove", "intouch-stale"]]
+
+
+def test_a_phone_nobody_touched_is_not_locked_while_the_ai_answers(intouch, monkeypatch):
+    proc = _SlowAnswer(3, '[{"start": "2026-11-21T07:00", "end": null}]')
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda cmd, **kw: proc)
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+    monkeypatch.setattr(intouch, "audit", lambda *a, **k: None)
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    monkeypatch.setattr(intouch.phone, "shell", lambda cmd, timeout=30: "")
+    monkeypatch.setattr(intouch, "_WATCH", intouch._TouchWatch())             # watching -- and no hand
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    found = intouch.ai_extract(["Shift List", "something unreadable"], dict(intouch.DEFAULTS, ai_command="ai"))
+    assert [s["start"] for s in found] == ["2026-11-21T07:00"]
+    assert locked == [] and intouch._UNLOCKED_BY_US is True                    # the job's own end locks it, with HOME
+
+
+def test_a_watcher_without_adb_counts_as_not_seeing(intouch, monkeypatch):
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+
+    def no_adb():
+        raise intouch.PhoneError("adb not found. In Termux run: pkg install android-tools")
+    monkeypatch.setattr(intouch.phone, "_adb_bin", no_adb)
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda *a, **k: pytest.fail("nothing may be started"))
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", REAL_SPAWN["f"])
+    watch = intouch._TouchWatch()
+    watch.start()
+    assert watch.proc is None and watch.reason() == watch.LOST
+
+
+def test_a_lock_that_failed_during_the_ai_wait_is_tried_again_until_it_works(intouch, monkeypatch):
+    # The charger is pulled while the AI is asked: the watcher goes blind AND the first lock fails,
+    # both from the same dropped link. That one failed try must not be the only one.
+    proc = _SlowAnswer(40, "[]")
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(intouch.time, "time", lambda: clock.__setitem__("t", clock["t"] + 1) or clock["t"])
+    monkeypatch.setattr(intouch.subprocess, "Popen", lambda cmd, **kw: proc)
+    monkeypatch.setattr(intouch, "log", lambda msg: None)
+    monkeypatch.setattr(intouch, "audit", lambda *a, **k: None)
+    tries = []
+
+    def lock():
+        tries.append(clock["t"])
+        if len(tries) < 3:
+            raise intouch.PhoneError("error: closed")
+        return True
+    monkeypatch.setattr(intouch.phone, "lock", lock)
+    watch = intouch._TouchWatch()
+    watch.dead = True
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    monkeypatch.setattr(intouch, "_RELOCK_PENDING_SINCE", 0.0)
+    intouch.ai_extract(["x"], dict(intouch.DEFAULTS, ai_command="ai"))
+    assert len(tries) == 3 and intouch._UNLOCKED_BY_US is False               # locked at the third go, then left alone
+    assert tries[1] - tries[0] >= 5 and intouch._RELOCK_PENDING_SINCE == 0.0  # a few seconds apart, not every second

@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import json
+import queue
 import sys
 from pathlib import Path
 
@@ -31,6 +32,59 @@ def intouch():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+class _NoProc:
+    """Stands in for the `adb shell getevent` process. Like the real one it reports nothing until
+    something happens (``feed``) and goes on until it is killed -- or until the link drops (``end``)."""
+
+    def __init__(self, lines=(), ends=False):
+        self._q = queue.Queue()
+        for line in lines:
+            self._q.put(line)
+        if ends:
+            self._q.put(None)
+        self.stdout = iter(self._q.get, None)
+        self.killed = False
+
+    def feed(self, line):
+        self._q.put(line + "\n")
+
+    def end(self):
+        self._q.put(None)
+
+    def kill(self):
+        self.killed = True
+        self._q.put(None)
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def _until(cond, seconds=3.0):
+    """Wait (real time) for something another thread does."""
+    import time as real_time
+    end = real_time.monotonic() + seconds
+    while not cond() and real_time.monotonic() < end:
+        real_time.sleep(0.01)
+    return cond()
+
+
+REAL_SPAWN = {}
+
+
+@pytest.fixture(autouse=True)
+def no_real_phone(intouch, monkeypatch):
+    """No test may reach a real phone: on a PC with one plugged in the tests would drive it."""
+    def refuse(*args, **kw):
+        raise intouch.PhoneError("no phone in tests")
+    monkeypatch.setattr(intouch.phone, "adb", refuse)
+    REAL_SPAWN.setdefault("f", intouch._TouchWatch.__dict__["_spawn"])
+    monkeypatch.setattr(intouch._TouchWatch, "_spawn", staticmethod(lambda: _NoProc()))
+    monkeypatch.setattr(intouch, "_WATCH", None)
+    monkeypatch.setattr(intouch.phone, "INPUT_GUARD", None)
+    monkeypatch.setitem(intouch._DOWN_SEEN, "at", 0.0)
+    monkeypatch.setitem(intouch._DOWN_SEEN, "look", 0.0)
 
 
 def _n(text, bounds, clickable=False, cls="TextView", desc="", pkg=PKG, password=False):
@@ -953,3 +1007,136 @@ def test_phone_left_open_by_a_killed_ghost_is_locked_by_the_service(intouch, env
     monkeypatch.setattr(intouch, "_ghost_pid", lambda: None)
     intouch.close_what_the_ghost_left_open()
     assert locked == [1] and not (ghost / "opened_by_ghost").exists()
+
+
+def test_a_job_that_was_stopped_by_a_hand_locks_without_pressing_home(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    intouch.relock_if_we_unlocked(home=False)
+    assert locked == [1] and env["shell"] == [] and intouch._UNLOCKED_BY_US is False
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    intouch.relock_if_we_unlocked()
+    assert locked == [1, 1] and env["shell"] == ["input keyevent 3"]            # the normal end of a job
+
+
+def test_a_stopped_job_whose_lock_failed_is_locked_on_the_next_tick_whatever_is_in_front(intouch, env, monkeypatch):
+    # Stopped by a hand, and the lock failed because the link dropped (charger pulled out). Half a
+    # minute later that phone -- unlocked by the service -- is in a hand that may not be the owner's.
+    monkeypatch.setattr(intouch, "_RELOCK_PENDING_HOME", True)                 # (so that the test leaves it True)
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (_ for _ in ()).throw(intouch.PhoneError("error: closed")))
+    intouch.relock_if_we_unlocked(home=False)
+    assert intouch._RELOCK_PENDING_SINCE > 0 and intouch._RELOCK_PENDING_HOME is False
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: "com.whatsapp/.Main")
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    intouch.retry_relock()
+    assert locked == [1] and env["shell"] == [] and intouch._RELOCK_PENDING_SINCE == 0.0   # locked, no HOME
+
+
+class _WatchedLoginForm(FakeLoginForm):
+    """The login form as a routine read meets it: every look and every tap asks the hands-off guard
+    first, as the real screen() and phone.shell() do. ``hand_at`` = a hand arrives at that moment."""
+
+    def __init__(self, intouch, watch, hand_at, wrong=False, **kw):
+        super().__init__(**kw)
+        self.intouch, self.watch, self.hand_at, self.wrong = intouch, watch, hand_at, wrong
+
+    def _ask(self):
+        if self.intouch.phone.INPUT_GUARD is not None:
+            self.intouch.phone.INPUT_GUARD()
+
+    def screen(self):
+        self.intouch._hands_off_check()
+        if self.submitted and not self.logged_in:
+            return super().screen() + [_n("Incorrect email or password", (100, 1200, 1100, 1300))]
+        return super().screen()
+
+    def shell(self, cmd, timeout=30):
+        self._ask()
+        out = super().shell(cmd, timeout)
+        if cmd.startswith("input text") and self.hand_at == "typed":
+            self.watch.hit = "the screen was touched"
+        return out
+
+    def tap(self, x, y):
+        self._ask()
+        if self.hand_at == "first tap":
+            self.watch.hit = "the screen was touched"
+        super().tap(x, y)
+        if self.wrong:
+            self.logged_in = False
+
+
+def _watched_login(intouch, monkeypatch, hand_at, wrong=False):
+    watch = intouch._TouchWatch()
+    form = _WatchedLoginForm(intouch, watch, hand_at, wrong=wrong, showing=False)
+    monkeypatch.setattr(intouch, "_WATCH", watch)
+    monkeypatch.setattr(intouch.phone, "INPUT_GUARD", intouch._hands_off_check)
+    return watch, form
+
+
+def test_a_hand_before_the_password_is_typed_stops_the_login_with_nothing_typed(intouch, env, monkeypatch):
+    watch, form = _watched_login(intouch, monkeypatch, "first tap")
+    with pytest.raises(intouch.HandsOff):
+        _login(intouch, env, monkeypatch, form)
+    assert form.text == "" and form.submitted == []
+    assert intouch._WATCH is watch and intouch.phone.INPUT_GUARD is intouch._hands_off_check
+
+
+def test_a_hand_after_the_password_is_typed_lets_the_login_finish_first(intouch, env, monkeypatch):
+    # Stopping there would leave the password in the box for whoever holds the phone.
+    watch, form = _watched_login(intouch, monkeypatch, "typed")
+    _login(intouch, env, monkeypatch, form)
+    assert form.logged_in and form.submitted == [SECRET]
+    assert any(r["action"] == "login" and r["result"] == "ok" for r in intouch.read_audit(1))
+    assert intouch._WATCH is watch and intouch.phone.INPUT_GUARD is intouch._hands_off_check   # asking again
+    with pytest.raises(intouch.HandsOff):
+        intouch._hands_off_check()                           # ... and the read stops at its next step
+
+
+def test_a_rejected_login_is_recorded_even_with_a_hand_on_the_phone(intouch, env, monkeypatch):
+    # Unread, the same wrong password would be sent again next time; InTouch locks after three.
+    watch, form = _watched_login(intouch, monkeypatch, "typed", wrong=True)
+    with pytest.raises(intouch.PhoneError, match="rejected"):
+        _login(intouch, env, monkeypatch, form)
+    assert len(form.submitted) == 1 and intouch.LOGIN_BLOCK_FILE.exists()
+    assert intouch._WATCH is watch and intouch.phone.INPUT_GUARD is intouch._hands_off_check
+
+
+def test_a_hand_in_the_last_moment_before_the_password_stops_the_login_with_nothing_typed(intouch, env, monkeypatch):
+    watch, form = _watched_login(intouch, monkeypatch, None)
+    real_hide, real_box, state = intouch._hide_password_box, intouch._box_now, {"hidden": False}
+
+    def hide(box):
+        state["hidden"] = real_hide(box)
+        return state["hidden"]
+
+    def box_now(box):
+        out = real_box(box)
+        if state["hidden"]:                                  # the last look before the typing: all is well...
+            watch.hit = "the screen was touched"             # ...and only now a hand arrives
+        return out
+    intouch.SECRET_FILE.write_text(SECRET)
+    monkeypatch.setattr(intouch, "_hide_password_box", hide)
+    monkeypatch.setattr(intouch, "_box_now", box_now)
+    with pytest.raises(intouch.HandsOff):
+        _login(intouch, env, monkeypatch, form)
+    assert form.text == "" and form.submitted == []
+    assert intouch._WATCH is watch and intouch.phone.INPUT_GUARD is intouch._hands_off_check
+
+
+def test_a_normal_jobs_failed_lock_asks_before_locking_even_after_an_earlier_stop(intouch, env, monkeypatch):
+    monkeypatch.setattr(intouch, "_RELOCK_PENDING_HOME", False)   # left behind by an earlier, stopped job
+    monkeypatch.setattr(intouch, "_UNLOCKED_BY_US", True)
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (_ for _ in ()).throw(intouch.PhoneError("error: closed")))
+    intouch.relock_if_we_unlocked()                               # the normal end of a job; the link dropped
+    assert intouch._RELOCK_PENDING_SINCE > 0 and intouch._RELOCK_PENDING_HOME is True
+    monkeypatch.setattr(intouch.phone, "in_call", lambda: False)
+    monkeypatch.setattr(intouch.phone, "foreground", lambda: "com.whatsapp/.Main")   # the owner picked it up
+    locked = []
+    monkeypatch.setattr(intouch.phone, "lock", lambda: (locked.append(1), True)[1])
+    intouch.retry_relock()
+    assert locked == [] and "Check your phone is locked" in env["sent"]             # told, not locked under them

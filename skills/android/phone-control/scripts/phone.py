@@ -99,7 +99,15 @@ def _shown(args: tuple[str, ...]) -> str:
     return joined[:200]
 
 
+# A job that must give way to the owner (a routine schedule read) puts a function here. It is
+# called before every command that touches the screen and stops the job by raising. None = off.
+INPUT_GUARD = None
+_TOUCHES_SCREEN = re.compile(r"\s*(input\s|am start\b|wm dismiss-keyguard)")
+
+
 def shell(cmd: str, timeout: float = 30) -> str:
+    if INPUT_GUARD is not None and _TOUCHES_SCREEN.match(cmd):
+        INPUT_GUARD()
     return adb("shell", cmd, timeout=timeout)
 
 
@@ -316,6 +324,21 @@ def screen_state() -> dict:
     }
 
 
+def rest_state() -> dict:
+    """Is the phone lying unused? ``awake``: the screen is on (lock screen included; an always-on
+    display is not). ``asleep_s``: seconds since the screen last went off, None when it is on or
+    the phone does not say. Android counts that time in uptime, which stands still in deep sleep,
+    so it can only come out too short -- never too long. Raises PhoneError when the state cannot
+    be read at all: the caller must then assume the phone is in use."""
+    out = shell("dumpsys power | grep -E 'mWakefulness=|mLastSleepTime=' | head -4")
+    wake = re.search(r"mWakefulness=(\w+)", out)
+    if not wake:
+        raise PhoneError("Could not read whether the screen is on (dumpsys power).")
+    down = wake.group(1) in ("Asleep", "Dozing")
+    slept = re.search(r"mLastSleepTime=\d+ \((\d+) ms ago\)", out)
+    return {"awake": not down, "asleep_s": int(slept.group(1)) / 1000 if down and slept else None}
+
+
 # ---------------------------------------------------------------- lock screen
 def in_call() -> bool:
     """True while a phone call is ringing or active. Nothing may type or tap then: key presses
@@ -484,6 +507,23 @@ def unlock() -> str:
     if in_call() or not lockscreen_in_front():
         # A call (or any app) came to the front while the bouncer was opening -- never type into it.
         raise PhoneError("Something other than the lock screen is in front (call?); nothing was entered.")
+    # Last moment to stop cleanly (a routine job asks whether the owner has taken the phone). From
+    # here to the phone's verdict nothing may interrupt: a PIN left typed but unconfirmed on the
+    # pad, or a wrong-PIN message nobody read, are both worse than finishing.
+    global INPUT_GUARD
+    guard = INPUT_GUARD
+    if guard is not None:
+        guard()
+    INPUT_GUARD = None
+    try:
+        return _enter_secret(kind, pattern, pattern_bounds, secret)
+    finally:
+        INPUT_GUARD = guard
+
+
+def _enter_secret(kind: str, pattern: str | None, pattern_bounds, secret: str) -> str:
+    """The second half of unlock(): enter the PIN / password / pattern once and read the verdict."""
+    global SECRET_ENTERED
     SECRET_ENTERED = True
     if kind == "pattern":
         _draw_pattern(pattern, pattern_bounds)
@@ -614,9 +654,27 @@ def swipe(direction: str) -> None:
 
 
 def open_app(package: str) -> None:
-    out = shell(f"monkey -p {shlex.quote(package)} -c android.intent.category.LAUNCHER 1")
-    if "No activities found" in out or "monkey aborted" in out:
+    """Bring an app to the front the way its home-screen icon does.
+
+    NOT with ``monkey -p <pkg> -c ...LAUNCHER 1`` (used until Dec 2026): on its way out monkey
+    un-freezes screen rotation, which switched the owner's Auto-rotate ON at every job. Measured
+    on the phone 24 Dec 2026 -- even ``monkey ... 0``, which opens nothing, turned
+    accelerometer_rotation from 0 to 1 -- and InTouch's login cannot be used sideways."""
+    # query-activities lists every launcher entry (resolve-activity answers with Android's chooser
+    # when an app has two); the first one is taken, as a tap on its first icon would.
+    out = shell("cmd package query-activities --brief -a android.intent.action.MAIN "
+                f"-c android.intent.category.LAUNCHER {shlex.quote(package)}")
+    activity = next((line.strip() for line in out.splitlines() if line.strip().startswith(package + "/")), "")
+    if not activity:
         raise PhoneError(f"Could not launch {package} (not installed?)")
+    # 0x10200000 = NEW_TASK | RESET_TASK_IF_NEEDED, what a launcher sends: a running app comes back
+    # to the front where it was instead of starting again.
+    out = shell("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                f"-f 0x10200000 -n {shlex.quote(activity)}")
+    # (am writes its errors to stderr and exits non-zero, which adb() already raises on; this only
+    # catches a link that merges the two -- anchored, so an activity called ...ErrorActivity is fine)
+    if re.search(r"^\s*Error\b", out, re.M):
+        raise PhoneError(f"Could not launch {package}: {(out.strip().splitlines() or [''])[-1][:120]}")
 
 
 def wait_text(text: str, timeout: float) -> dict:

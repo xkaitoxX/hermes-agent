@@ -266,3 +266,164 @@ def test_secret_entered_flag_marks_the_point_of_no_retry(fake_phone):
     assert phone.SECRET_ENTERED is True
     fake_phone["locked"] = False
     assert phone.unlock() == "already" and phone.SECRET_ENTERED is False
+
+
+# ---- opening an app ------------------------------------------------------------------------------
+LAUNCHERS = ("{n} activities found:\n  Activity #0:\n    priority=0 preferredOrder=0 match=0x108000 "
+             "specificIndex=-1 isDefault=false\n    com.example.app/crc64abc.SplashActivity\n")
+STARTED = "Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] cmp=%s }\n"
+
+
+def _launching(monkeypatch, listing, started=STARTED % "com.example.app/crc64abc.SplashActivity"):
+    ran = []
+
+    def shell(cmd, timeout=30):
+        ran.append(cmd)
+        return listing if cmd.startswith("cmd package") else started
+    monkeypatch.setattr(phone, "shell", shell)
+    return ran
+
+
+def test_open_app_starts_the_launcher_activity_and_never_uses_monkey(monkeypatch):
+    # `monkey -p <pkg> 1` switched the owner's Auto-rotate ON every time (measured 24 Dec 2026).
+    ran = _launching(monkeypatch, LAUNCHERS.format(n=1))
+    phone.open_app("com.example.app")
+    assert not any("monkey" in c for c in ran)
+    assert ran == ["cmd package query-activities --brief -a android.intent.action.MAIN "
+                   "-c android.intent.category.LAUNCHER com.example.app",
+                   # exactly what a home-screen icon sends: a running app comes forward where it was
+                   "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+                   "-f 0x10200000 -n com.example.app/crc64abc.SplashActivity"]
+
+
+def test_open_app_takes_the_first_icon_of_an_app_that_has_two(monkeypatch):
+    two = LAUNCHERS.format(n=2) + ("  Activity #1:\n    priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 "
+                                    "isDefault=false\n    com.example.app/.SecondIcon\n")
+    ran = _launching(monkeypatch, two)
+    phone.open_app("com.example.app")
+    assert ran[-1].endswith(" -n com.example.app/crc64abc.SplashActivity")
+
+
+@pytest.mark.parametrize("answer", ["No activities found\n", "", "1 activities found:\n    com.example.application/.Main\n"])
+def test_open_app_of_something_not_installed_says_so_and_starts_nothing(monkeypatch, answer):
+    ran = _launching(monkeypatch, answer)
+    with pytest.raises(phone.PhoneError, match="not installed"):
+        phone.open_app("com.example.app")
+    assert len(ran) == 1 and "am start" not in ran[0]
+
+
+def test_open_app_reports_a_start_that_android_refused(monkeypatch):
+    _launching(monkeypatch, LAUNCHERS.format(n=1),
+               "Starting: Intent { ... }\nError type 3\nError: Activity class {com.example.app/.Main} does not exist.\n")
+    with pytest.raises(phone.PhoneError, match="does not exist"):
+        phone.open_app("com.example.app")
+
+
+def test_open_app_is_not_fooled_by_an_activity_with_error_in_its_name(monkeypatch):
+    listing = "1 activities found:\n  Activity #0:\n    priority=0\n    com.example.app/.ErrorReportActivity\n"
+    _launching(monkeypatch, listing, STARTED % "com.example.app/.ErrorReportActivity")
+    phone.open_app("com.example.app")
+
+
+@pytest.mark.parametrize("power, want", [
+    ("  mWakefulness=Awake\n  mLastSleepTime=264267987 (333244 ms ago)\n", {"awake": True, "asleep_s": None}),
+    ("  mWakefulness=Dozing\n  mLastSleepTime=264267987 (333244 ms ago)\n", {"awake": False, "asleep_s": 333.244}),
+    ("  mWakefulness=Asleep\n  mLastSleepTime=1 (90 ms ago)\n", {"awake": False, "asleep_s": 0.09}),
+    ("  mWakefulness=Asleep\n", {"awake": False, "asleep_s": None}),
+    ("  mWakefulness=Dreaming\n  mLastSleepTime=1 (900000 ms ago)\n", {"awake": True, "asleep_s": None}),
+])
+def test_rest_state_reads_whether_the_screen_is_off_and_for_how_long(monkeypatch, power, want):
+    asked = []
+    monkeypatch.setattr(phone, "shell", lambda cmd, timeout=30: asked.append(cmd) or power)
+    assert phone.rest_state() == want
+    assert asked[0].startswith("dumpsys power") and "mWakefulness=|mLastSleepTime=" in asked[0]
+
+
+def test_rest_state_that_cannot_be_read_is_an_error_not_a_guess(monkeypatch):
+    monkeypatch.setattr(phone, "shell", lambda cmd, timeout=30: "")
+    with pytest.raises(phone.PhoneError):
+        phone.rest_state()
+
+
+def test_the_input_guard_is_asked_before_anything_that_touches_the_screen(monkeypatch):
+    sent, asked = [], []
+    monkeypatch.setattr(phone, "adb", lambda *a, **k: (sent.append(a[1]), "")[1])
+    monkeypatch.setattr(phone, "INPUT_GUARD", lambda: asked.append(1))
+    touching = ["input tap 5 5", "input keyevent 3", "input swipe 1 2 3 4 200", "wm dismiss-keyguard",
+                "am start -a android.intent.action.MAIN -n a/.B", "input text abc"]
+    looking = ["dumpsys power | grep mWakefulness=", "wm size", "cmd package resolve-activity --brief x",
+               "am startservice -n com.termux/.app.RunCommandService", "dumpsys input_method | grep mInputShown"]
+    for cmd in touching + looking:
+        phone.shell(cmd)
+    assert len(asked) == len(touching) and sent == touching + looking
+
+    def stop():
+        raise RuntimeError("hands off")
+    monkeypatch.setattr(phone, "INPUT_GUARD", stop)
+    sent.clear()
+    with pytest.raises(RuntimeError):
+        phone.shell("input tap 5 5")
+    assert sent == []                                                          # refused before it was sent
+    phone.shell("dumpsys power | grep mWakefulness=")
+    monkeypatch.setattr(phone, "INPUT_GUARD", None)
+    phone.shell("input tap 5 5")
+    assert sent == ["dumpsys power | grep mWakefulness=", "input tap 5 5"]
+
+
+def _guarded(fake_phone, monkeypatch, guard):
+    """fake_phone, with what the real phone.shell() does first: ask the guard before touching the screen."""
+    plain = phone.shell
+    seen = []
+
+    def shell(cmd, timeout=30):
+        if phone.INPUT_GUARD is not None and phone._TOUCHES_SCREEN.match(cmd):
+            phone.INPUT_GUARD()
+        seen.append((cmd, phone.INPUT_GUARD))
+        return plain(cmd, timeout)
+    monkeypatch.setattr(phone, "shell", shell)
+    monkeypatch.setattr(phone, "INPUT_GUARD", guard)
+    return seen
+
+
+class _Hand(Exception):
+    pass
+
+
+def test_unlock_asks_the_guard_until_the_pin_and_then_finishes_undisturbed(fake_phone, monkeypatch):
+    phone.PIN_FILE.write_text("4826")
+    fake_phone["accept"] = "keyevent 66"
+    asked = []
+    guard = lambda: asked.append(len(fake_phone["shell"]))  # noqa: E731
+    seen = _guarded(fake_phone, monkeypatch, guard)
+    assert phone.unlock() == "unlocked"
+    pin_at = next(i for i, (c, _) in enumerate(seen) if "input text" in c)
+    assert asked and all(g is None for _, g in seen[pin_at:])                 # PIN, ENTER, verdict: nobody asked
+    assert any("keyevent 66" in c for c, _ in seen[pin_at:])
+    assert all(g is guard for _, g in seen[:pin_at])
+    assert phone.INPUT_GUARD is guard                                          # asking again afterwards
+
+
+def test_a_hand_at_the_last_moment_means_the_pin_is_never_typed(fake_phone, monkeypatch):
+    phone.PIN_FILE.write_text("4826")
+    fake_phone["accept"] = "keyevent 66"
+    calls = []
+
+    def guard():                                                               # the hand arrives once the pad is up
+        calls.append(1)
+        if any("mCurrentFocus" in c for c in fake_phone["shell"]):
+            raise _Hand()
+    _guarded(fake_phone, monkeypatch, guard)
+    with pytest.raises(_Hand):
+        phone.unlock()
+    assert not any("input text" in c for c in fake_phone["shell"]) and phone.SECRET_ENTERED is False
+    assert fake_phone["locked"] and phone.INPUT_GUARD is guard and calls
+
+
+def test_the_guard_is_back_after_an_unlock_that_failed(fake_phone, monkeypatch):
+    phone.PIN_FILE.write_text("0000")
+    fake_phone["screen"] = PIN_PAD + WRONG_PIN
+    guard = lambda: None  # noqa: E731
+    _guarded(fake_phone, monkeypatch, guard)
+    with pytest.raises(phone.PhoneError, match="paused"):
+        phone.unlock()
+    assert phone.INPUT_GUARD is guard

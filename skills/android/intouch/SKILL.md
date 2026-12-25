@@ -45,7 +45,23 @@ the user. If the window closes without a book-on it notifies them to do it by ha
   means booked on.
 - Shifts are read only at the check times (3x/day by default). A restart does not trigger a read;
   a failed read retries at most 3 times (10/20/40 min apart), and the phone is taken over at most
-  `max_reads_per_day` (5) times a day for reads. `pre_window_read` adds a read ~1 h before a window.
+  `max_reads_per_day` (5) times a day for reads (reads the owner interrupted do not count; there
+  can be up to 6 of those a day on top). `pre_window_read` adds a read ~1 h before a window.
+- OWNER'S RULE (24 Dec 2026): only a book-on may take the phone over while the owner is using it.
+  A shift read waits until the phone has been PUT DOWN -- screen off for `read_idle_seconds` (120);
+  a lit screen always means "in use", whatever is on it -- and stops when the screen is touched or
+  the power button pressed (audit: `read stopped`; it tries again ten minutes later, at most 6
+  stops a day). It also stops when it can no longer see touches (the link dropped). Two things are
+  finished before it stops, a few seconds each: a phone PIN that has begun to go in, and an InTouch
+  login from the moment the password is typed (a half-entered secret or an unread "wrong password"
+  is worse). If the service had unlocked the phone itself it locks it again -- without pressing
+  HOME -- because whoever picked it up may not be the owner. The audit says "read waiting: you're
+  using the phone" once, not at every look. After 30 hours without any read the owner gets one
+  notification a day (daytime only). So `shifts`, `calendar`, `refresh` and `book-on --dry-run`
+  (which all drive the screen right now, no waiting) are for when the owner asks for them in this
+  conversation -- never run them on your own initiative, in a cron job or "to check".
+- Apps are opened with `am start` (phone.open_app), never with `monkey`: monkey switches the phone's
+  Auto-rotate ON every time it runs, and InTouch's login cannot be used sideways.
 - The service never stops on an error, restarts itself when its code is updated, and the
   watchdog job restarts it if Android kills it or the phone reboots.
 - InTouch is erratic (fingerprint prompts before and/or after the password, random dialogs);
@@ -84,7 +100,7 @@ $IT calendar        # the Calendar tab as text
 $IT refresh         # re-read shifts into the saved schedule
 $IT schedule        # saved upcoming shifts
 $IT add-shift 2026-11-21 08:00 --end 16:00   # if a shift was not picked up
-$IT book-on --dry-run   # show what it would tap (safe)
+$IT book-on --dry-run   # show what it would tap (taps nothing in InTouch, but does take the screen)
 $IT start | stop    # background service (reads 3x/day, books on in windows)
 $IT install-watchdog   # Android job: every 15 min + after reboot, restart the service if needed
 $IT reconnect       # try to restore the phone-control link (after a reboot)
@@ -96,14 +112,16 @@ $IT config check_times '["07:00","13:00","19:00"]'
 
 ## When the user asks...
 
-- "What are my shifts / when is my next shift?" -> `status`; if the schedule looks stale, `refresh`.
+- "What are my shifts / when is my next shift?" -> `status` / `schedule` (nothing is touched). Only
+  if the owner asks for a fresh read now: `refresh` (it takes over the screen they are looking at).
 - "Book me on now" -> `book-on`. Explain the result. `not_available` usually means InTouch has
   no book-on button yet (outside the window or not on site).
 - "Is auto book-on running?" -> `status`; offer `start` if stopped. `status` also shows where the
   service runs (it must say `in: app`) and whether the watchdog job exists. `start` always launches
   the service inside the Termux app, even from a USB/adb shell: anything left running in the USB
   shell is killed when the cable is unplugged. The service renews its own watchdog every 6 hours.
-- A shift is missing -> `refresh`, then `add-shift` with the times the user gives.
+- A shift is missing -> `add-shift` with the times the user gives. A `refresh` first only if they
+  agree to the screen being taken over now.
 
 ## Login
 

@@ -37,6 +37,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -65,10 +66,14 @@ DEFAULTS = {
     # Schedule reads take over the phone, so they are rationed: only at check_times (no extra read
     # before a window unless pre_window_read is on), a failed read retries at most read_retries
     # times (10, 20, 40 min apart) and is then skipped until the next check time, and never more
-    # than max_reads_per_day takeovers per day. Restarting the service does not cause a read.
+    # than max_reads_per_day takeovers per day (a read the owner interrupted by picking the phone up
+    # does not count; there can be up to 6 of those a day on top). Restarting causes no read.
     "pre_window_read": False,
     "read_retries": 3,
     "max_reads_per_day": 5,
+    # A routine read starts only once the phone has been put down: screen off for this long. It
+    # stops at once when the owner touches the screen or presses power. (Book-on never waits.)
+    "read_idle_seconds": 120,
     "auto_book_on": True,
     "auto_unlock": True,  # only takes effect once the user saved a PIN (phone.py set-unlock-pin)
     "use_ai_for_schedule": True,
@@ -213,6 +218,14 @@ def notify(title: str, text: str, nid: str = "intouch") -> None:
             log(f"notification could not be shown: {exc!r}"[:200])
 
 
+def _unnotify(nid: str) -> None:
+    if shutil.which("termux-notification-remove"):
+        try:
+            subprocess.run(["termux-notification-remove", nid], capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
 def buzz_hard(cfg: dict) -> None:
     """Three long vibrations: the owner has to DO something for a book-on (take the phone out of a
     pocket, unlock it, book on by hand). On 12 and 19 Dec 2026 two shifts were missed with the
@@ -282,11 +295,171 @@ def _labels_hit(elems: list[dict], labels: list[str], clickable_only: bool = Tru
     return min(hits, key=lambda e: (not e["text"], _area(e) or 10**9))
 
 
+MAX_READ_STOPS_PER_DAY = 6
+
+
+class HandsOff(Exception):
+    """The owner took the phone during a routine job: stop touching it at once. Deliberately not a
+    PhoneError -- those are retried, and retrying here means fighting the owner for the screen."""
+
+
+class _TouchWatch:
+    """Notices a real hand on the phone while a schedule read is running. `getevent` prints what
+    the kernel's input devices report -- a finger on the glass, the power key -- and nothing of
+    what the service itself sends with `input` (that is injected above the kernel). Volume keys
+    are left out (the owner's prank gesture, and they do not mean "I want my phone")."""
+
+    # A finger position or a key going down. (Nothing is reported when the service wakes the
+    # screen, swipes or puts it to sleep -- checked on the phone 24 Dec 2026.)
+    _HAND = re.compile(r"ABS_MT_POSITION|BTN_TOUCH\s+DOWN|KEY_POWER\s+DOWN")
+
+    LOST = "I lost sight of the touch screen (the link to the phone dropped)"
+
+    def __init__(self) -> None:
+        self.proc = None
+        self.hit = ""
+        self.dead = False  # the event stream ended by itself: from then on nothing can be seen
+        self._stopping = False
+
+    def reason(self) -> str:
+        """Why the job must stop now ('' = carry on). Not being able to see counts as well: the
+        link drops when a charger is pulled out -- exactly when someone picks the phone up."""
+        return self.hit or (self.LOST if self.dead else "")
+
+    @staticmethod
+    def _spawn():
+        return subprocess.Popen([phone._adb_bin(), "-s", phone.SERIAL, "shell", "getevent", "-ql"],
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+                                text=True, errors="replace")
+
+    def start(self) -> None:
+        try:
+            self.proc = self._spawn()
+        except (OSError, ValueError, PhoneError) as exc:
+            self.proc = None
+            self.dead = True
+            log(f"could not watch for touches, so the read does not start: {exc!r}"[:200])
+            return
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+
+    def _read(self, proc) -> None:
+        try:
+            for line in proc.stdout:  # keeps reading after a hit, so the phone's side never blocks
+                if not self.hit and self._HAND.search(line):
+                    self.hit = "the power button was pressed" if "KEY_POWER" in line else "the screen was touched"
+        except (OSError, ValueError):
+            pass
+        finally:
+            if not self._stopping:
+                self.dead = True
+
+    def stop(self) -> None:
+        self._stopping = True
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:  # the phone's half of it would otherwise sit there until the next touch
+            # ("-q[l]" so the command does not match itself; the prank's listener runs "-lq")
+            phone.adb("shell", "pkill -f 'getevent -q[l]'", check=False, timeout=10)
+        except PhoneError:
+            pass
+
+
+_WATCH: _TouchWatch | None = None  # set while a routine read is driving the screen
+
+
+def _hands_off_check() -> None:
+    why = _WATCH.reason() if _WATCH is not None else ""
+    if why:
+        raise HandsOff(why)
+
+
+_HAND_LOCK = {"next": 0.0}
+
+
+def _lock_now_if_a_hand_is_on_the_phone() -> None:
+    """For waits that need nothing from the screen (the AI call takes up to 3 minutes): a phone this
+    job unlocked must not lie open in someone's hand meanwhile. Tried every few seconds until it
+    works -- the link is often down for a moment just then (a pulled charger) -- and the job's own
+    end tries once more, because _UNLOCKED_BY_US is only cleared once the phone is locked."""
+    global _UNLOCKED_BY_US
+    if _WATCH is None or not _WATCH.reason() or not _UNLOCKED_BY_US or time.time() < _HAND_LOCK["next"]:
+        return
+    _HAND_LOCK["next"] = time.time() + 5
+    guard, phone.INPUT_GUARD = phone.INPUT_GUARD, None
+    try:
+        if phone.lock():
+            _UNLOCKED_BY_US = False
+            log("locked the phone again (someone picked it up)")
+            audit("lock", "ok", "locked the phone again (someone picked it up)")
+    except PhoneError:
+        pass
+    finally:
+        phone.INPUT_GUARD = guard
+
+
+def _finish_without_stopping() -> None:
+    """Asks one last time whether a hand is on the phone, then switches the asking off (login()
+    switches it back on when it returns). For the login from the moment the password is typed: a
+    password left in the box for whoever holds the phone, or InTouch's answer to a login that
+    nobody read (a rejected one would be sent again; InTouch locks the account after 3), are both
+    worse than the few seconds it takes to finish."""
+    global _WATCH
+    _hands_off_check()
+    _WATCH, phone.INPUT_GUARD = None, None
+
+
 def screen() -> list[dict]:
+    _hands_off_check()
     return phone.visible_elements(phone.dump_screen())
 
 
 _UNLOCKED_BY_US = False
+# For phones that give no sleep time: when phone_is_down first saw the screen off, and when it last looked.
+_DOWN_SEEN = {"at": 0.0, "look": 0.0}
+
+
+def _idle_need(cfg: dict) -> float:
+    try:
+        return max(0.0, float(cfg.get("read_idle_seconds")))
+    except (TypeError, ValueError):
+        return 120.0
+
+
+def phone_is_down(cfg: dict) -> str | None:
+    """None when the phone has been put down, else why a routine read must wait.
+
+    "Put down" = the screen has been off for ``read_idle_seconds``. A lit screen always means
+    wait, whatever is on it: home screen, lock screen, InTouch, Termux (until Dec 2026 those
+    counted as idle, and reads started under the owner's fingers). Anything that cannot be read
+    means wait too. Book-on attempts never ask."""
+    need = _idle_need(cfg)
+    mins = f"{need / 60:g} min"
+    looked, _DOWN_SEEN["look"] = _DOWN_SEEN["look"], time.time()
+    if _DOWN_SEEN["look"] - looked > 90:
+        _DOWN_SEEN["at"] = 0.0  # nobody looked in between: a dark screen seen back then proves nothing now
+    if _ghost_pid():
+        return "your ghost prank is armed"
+    try:
+        if phone.in_call():
+            return "call in progress"
+        rest = phone.rest_state()
+    except PhoneError:
+        return "I can't tell whether you're using the phone"
+    if rest["awake"]:
+        _DOWN_SEEN["at"] = 0.0
+        return f"you're using the phone (I wait until its screen has been off for {mins})"
+    _DOWN_SEEN["at"] = _DOWN_SEEN["at"] or time.time()
+    off_for = rest["asleep_s"] if rest["asleep_s"] is not None else time.time() - _DOWN_SEEN["at"]
+    if off_for < need:
+        return f"you're using the phone (I wait until its screen has been off for {mins})"
+    _DOWN_SEEN["at"] = 0.0
+    return None
 
 
 def user_is_busy(cfg: dict) -> bool:
@@ -484,13 +657,16 @@ def resume_unlock_if_user_unlocked() -> None:
         audit("unlock", "resumed", "automatic unlock switched back on after you unlocked the phone")
 
 
-def relock_if_we_unlocked() -> None:
+def relock_if_we_unlocked(home: bool = True) -> None:
+    """Lock the phone again if this job unlocked it. ``home=False``: lock only, do not first leave
+    whatever is on the screen (someone has just taken the phone into their hand)."""
     global _UNLOCKED_BY_US
     if _UNLOCKED_BY_US:
         _UNLOCKED_BY_US = False
         try:
-            phone.shell("input keyevent 3")
-            time.sleep(0.5)
+            if home:
+                phone.shell("input keyevent 3")
+                time.sleep(0.5)
             if phone.lock():
                 log("locked the phone again")
                 audit("lock", "ok", "locked the phone again")
@@ -498,20 +674,25 @@ def relock_if_we_unlocked() -> None:
                 log("screen off; the phone locks after its lock-screen delay")
                 audit("lock", "ok", "screen off; the phone locks after its lock-screen delay")
         except PhoneError as exc:
-            global _RELOCK_PENDING_SINCE
+            global _RELOCK_PENDING_SINCE, _RELOCK_PENDING_HOME
             _RELOCK_PENDING_SINCE = time.time()
+            _RELOCK_PENDING_HOME = home
             log(f"could not lock the phone again: {exc}")
             audit("lock", "failed", f"could not lock the phone again ({(str(exc).splitlines() or [''])[0][:80]}); "
                   "trying again in a moment")
 
 
 _RELOCK_PENDING_SINCE = 0.0
+_RELOCK_PENDING_HOME = True  # False: the job was stopped by a hand on the phone -- lock, but no HOME
 
 
 def retry_relock() -> None:
     """Locking failed a moment ago (the link dropped): do it now -- but only within 90 seconds and
     only if the phone still looks as we left it (home screen or InTouch in front). If the owner has
-    picked it up since, locking it under them would be wrong: then they are told instead."""
+    picked it up since, locking it under them would be wrong: then they are told instead.
+    Different when the job had been STOPPED by a hand on the phone: that phone was unlocked by the
+    service and is in a hand that may not be the owner's, so it is locked whatever is in front --
+    without the HOME press."""
     global _RELOCK_PENDING_SINCE
     if not _RELOCK_PENDING_SINCE:
         return
@@ -522,8 +703,9 @@ def retry_relock() -> None:
             _RELOCK_PENDING_SINCE = 0.0
             audit("lock", "ok", "the phone is locked")
             return
-        if waited <= 90 and not user_is_busy(config()):
-            phone.shell("input keyevent 3")
+        if waited <= 90 and (not _RELOCK_PENDING_HOME or not user_is_busy(config())):
+            if _RELOCK_PENDING_HOME:
+                phone.shell("input keyevent 3")
             if phone.lock():
                 _RELOCK_PENDING_SINCE = 0.0
                 log("locked the phone again (second try)")
@@ -631,6 +813,17 @@ def _type_secret_command(text: str) -> str:
 
 
 def login(cfg: dict, elems: list[dict]) -> None:
+    """Log in (see _login). A routine read can be stopped by a hand on the phone up to the moment
+    the password is typed; from there the login is finished and its result read first."""
+    global _WATCH
+    watch, guard = _WATCH, phone.INPUT_GUARD
+    try:
+        _login(cfg, elems)
+    finally:
+        _WATCH, phone.INPUT_GUARD = watch, guard
+
+
+def _login(cfg: dict, elems: list[dict]) -> None:
     """Fill InTouch's login form with the password the user saved via `set-password`.
 
     The password goes straight from the private file to the field via adb; it is never printed,
@@ -692,6 +885,7 @@ def login(cfg: dict, elems: list[dict]) -> None:
         box, on_screen = _box_now(pwd_now)
         if box is None or not _cursor_in(box, on_screen):
             continue
+        _finish_without_stopping()
         phone.shell(_type_secret_command(secret))
         time.sleep(1.0)
         elems = screen()
@@ -1401,10 +1595,28 @@ def ai_extract(texts: list[str], cfg: dict) -> list[dict]:
     )
     cmd = cfg["ai_command"].split() + [prompt]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=180).stdout
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError as exc:
         log(f"AI schedule extraction failed: {exc}")
         return []
+    deadline = time.time() + 180
+    while True:
+        try:
+            out = proc.communicate(timeout=1)[0] or ""
+            break
+        except subprocess.TimeoutExpired:
+            if time.time() >= deadline:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=10)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                log("AI schedule extraction failed: no answer within 180 s")
+                return []
+            _lock_now_if_a_hand_is_on_the_phone()  # the answer needs nothing from the screen
+        except OSError as exc:
+            log(f"AI schedule extraction failed: {exc}")
+            return []
     m = re.search(r"\[.*\]", out, re.DOTALL)
     try:
         items = json.loads(m.group(0)) if m else []
@@ -1558,6 +1770,7 @@ def refresh_schedule(cfg: dict) -> list[dict]:
                     next(x for x in found if x["start"] == s["start"]).setdefault("on_site_seen", s["on_site_seen"])
             _calendar_fails(reset=True)
         except PhoneError as exc:
+            _hands_off_check()  # the owner switching the screen off is a stop, not a calendar that failed
             calendar_ok = False  # keep the shifts we already know rather than "remove" them
             log(f"calendar read failed: {exc}")
             audit("read", "failed", f"calendar part: {exc}")
@@ -1624,7 +1837,7 @@ def refresh_schedule(cfg: dict) -> list[dict]:
           (": " + "; ".join(_shift_label(s) for s in upcoming[:6]) if upcoming else ""))
     try:
         phone.shell("input keyevent 3")  # back to home screen
-    except PhoneError:
+    except (PhoneError, HandsOff):
         pass  # the read is complete; a link drop on the way out does not make it a failed read
     return sched
 
@@ -2161,6 +2374,7 @@ class _Service:
         self.last_link_check = 0.0
         self.link_alerted_at = 0.0
         self.link_gap = 30.0  # while the link is down: 30 s, 1, 2, 5 min between tries
+        self.recheck_soon = False  # the last read is only waiting for the phone to be put down
 
     def save(self) -> None:
         save_json(STATE_FILE, self.state)
@@ -2209,22 +2423,39 @@ class _Service:
         return t.get("n", 0) if t.get("day") == f"{now:%Y-%m-%d}" else 0
 
     def read_schedule(self, cfg: dict, now: dt.datetime, why: str) -> str:
-        """'ok' | 'postponed' (nothing was touched: no link, phone in use, locked, in a call)
-        | 'failed' (we took over the screen but the read went wrong)."""
+        """'ok' | 'postponed' (no link, phone in use or only just put down, locked, in a call -- or
+        someone picked it up during the read, which then stopped) | 'failed' (we took over the
+        screen but the read went wrong)."""
+        global _WATCH
         self.state["last_read_try"] = now.timestamp()
+        self.recheck_soon = False
 
         def postponed(reason: str) -> str:
-            log(f"schedule read ({why}) postponed: {reason}")
-            if self.state.get("last_postponed") != reason:  # audit once per reason, not every 10 min
+            if not self.state.get("last_read_ok"):  # never read yet: remember since when it has been waiting
+                self.state.setdefault("read_wait_since", now.isoformat(timespec="minutes"))
+            if self.state.get("last_postponed") != reason:  # said once per reason, not at every look
+                log(f"schedule read ({why}) postponed: {reason}")
                 audit("read", "postponed", f"{why} read waiting: {reason}")
                 self.state["last_postponed"] = reason
             return "postponed"
 
         if not self.link(cfg, force=True):
             return postponed("can't control the phone (wireless debugging off?)")
-        if user_is_busy(cfg):
-            return postponed("you're using the phone")
+        if self._stops_today(now) >= MAX_READ_STOPS_PER_DAY:
+            return postponed(f"{MAX_READ_STOPS_PER_DAY} shift checks were stopped today (the phone was picked up, "
+                             "or I could not watch its screen); next try tomorrow")
+        waiting = phone_is_down(cfg)
+        if waiting:
+            self.recheck_soon = True  # looking costs nothing and lights nothing: look again in a minute
+            return postponed(waiting)
+        watch = _TouchWatch()
+        counted = False
         try:
+            # From here on a real touch or the power key stops the read: every look at the screen and
+            # every key, tap, swipe or app start asks first -- the wake-up and the way to the PIN pad
+            # included (phone.unlock itself finishes a PIN it has begun, see there).
+            watch.start()
+            _WATCH, phone.INPUT_GUARD = watch, _hands_off_check
             access = ensure_awake_unlocked()
             if access != "ok":
                 return postponed("call in progress" if access == "in_call" else
@@ -2232,18 +2463,73 @@ class _Service:
                                  "phone locked" + (" and auto-unlock is paused" if phone.unlock_paused() else ""))
             self.state.pop("last_postponed", None)
             self.state["takeovers"] = {"day": f"{now:%Y-%m-%d}", "n": self._takeovers_today(now) + 1}
+            counted = True
             self.save()
             log(f"schedule read ({why}): reading InTouch "
                 f"(phone use {self.state['takeovers']['n']} of max {cfg['max_reads_per_day']} today)")
             refresh_schedule(cfg)
             self.state["last_read_ok"] = now.isoformat(timespec="minutes")
+            self.state.pop("read_wait_since", None)
             return "ok"
-        except Exception as exc:  # any failure counts against the retry limit
-            log(f"schedule read ({why}) failed: {exc}")
-            audit("read", "failed", str(exc))
-            return "failed"
+        except Exception as exc:
+            _WATCH, phone.INPUT_GUARD = None, None
+            # A hand on the phone (or no way of telling) makes whatever went wrong a stop, not a
+            # failure: the owner switching the screen off surfaces as "the phone locked itself".
+            hand = str(exc) if isinstance(exc, HandsOff) else watch.reason()
+            if not hand:  # any real failure counts against the retry limit
+                log(f"schedule read ({why}) failed: {exc}")
+                audit("read", "failed", str(exc))
+                return "failed"
+            # Not a failed read and not one of the day's reads -- but counted, so a phone that wakes
+            # in a pocket (cloth on the glass looks like a hand) cannot go on all day.
+            if counted:
+                self.state["takeovers"] = {"day": f"{now:%Y-%m-%d}", "n": max(0, self._takeovers_today(now) - 1)}
+            self.state["read_stops"] = {"day": f"{now:%Y-%m-%d}", "n": self._stops_today(now) + 1}
+            if not self.state.get("last_read_ok"):
+                self.state.setdefault("read_wait_since", now.isoformat(timespec="minutes"))
+            log(f"schedule read ({why}) stopped: {hand}")
+            audit("read", "stopped", f"{why} read stopped at once: {hand}. Nothing was changed; "
+                  "I'll try again once the phone has been put down.")
+            self.state["last_postponed"] = "you picked the phone up" if watch.hit else hand
+            return "postponed"
         finally:
-            relock_if_we_unlocked()
+            _WATCH, phone.INPUT_GUARD = None, None
+            # A hand on the phone: do not press HOME under it. If this job unlocked the phone it is
+            # still locked again -- whoever holds it may not be the owner.
+            relock_if_we_unlocked(home=not watch.reason())
+            watch.stop()
+
+    def _stops_today(self, now: dt.datetime) -> int:
+        stops = self.state.get("read_stops") or {}
+        return stops.get("n", 0) if stops.get("day") == f"{now:%Y-%m-%d}" else 0
+
+    def warn_if_schedule_is_stale(self, cfg: dict, now: dt.datetime, pending: bool) -> None:
+        """Reads that keep waiting say nothing. After 30 hours without one the owner is told, at most
+        once in 24 hours -- and only on a tick with a check time overdue (``pending``), so never in
+        the night and never in the hours before the day's first check time."""
+        if not pending or now.timestamp() - self.state.get("stale_warned_at", 0) < 24 * 3600:
+            return
+        read = self.state.get("last_read_ok")
+        since = read or self.state.get("read_wait_since")
+        try:
+            age = now - dt.datetime.fromisoformat(since)
+        except (TypeError, ValueError):
+            return
+        if age < dt.timedelta(hours=30):
+            return
+        self.state["stale_warned_at"] = now.timestamp()
+        why = self.state.get("last_postponed") or ""
+        text = (f"I look at InTouch only while the phone lies with its screen off (for "
+                f"{_idle_need(cfg) / 60:g} min or more).")
+        if why:
+            text += f" Waiting because: {why}."
+        if why.startswith("phone locked"):
+            text += " To read while it is locked I need your saved unlock PIN (Termux: phone.py set-unlock-pin)."
+        upcoming = [x for x in load_json(SCHEDULE_FILE, []) if isinstance(x, dict)
+                    and str(x.get("start", "")) > now.isoformat(timespec="minutes")]
+        text += " Saved shifts are still booked on." if upcoming else " No shifts are saved, so nothing is booked on."
+        notify("Shifts not checked since " + read[5:16].replace("T", " ") if read else "Shifts not checked yet",
+               text, nid="intouch-stale")
 
     def tick(self, now: dt.datetime | None = None) -> None:
         cfg = config()
@@ -2281,6 +2567,8 @@ class _Service:
             else:
                 why = "first start" if self.startup_pending else ("pre-window" if pre and not due else "daily")
                 result = self.read_schedule(cfg, now, why)
+                if result == "postponed" and self.recheck_soon:
+                    self.state["last_read_try"] = now.timestamp() - gap + 60
             if result == "failed":
                 fails += 1
                 self.state["read_fails"] = fails
@@ -2291,6 +2579,8 @@ class _Service:
                            f"Tried {fails} times; I'll try again at the next check time. Your saved shifts "
                            "are still used for book-on.", nid="intouch-read")
                     result = "gave_up"
+            if result == "ok" and self.state.pop("stale_warned_at", None):
+                _unnotify("intouch-stale")  # "Shifts not checked" is no longer true
             if result in ("ok", "gave_up"):
                 self.startup_pending = False
                 self.state["read_fails"] = 0
@@ -2313,6 +2603,10 @@ class _Service:
                 log(f"book-on handling for {start} failed (continuing): {exc!r}"[:300])
                 audit("book_on", "error", f"unexpected problem: {exc!r}"[:200],
                       shift=start if isinstance(start, str) else None)
+        try:  # (after the book-on attempts: a notification can take seconds)
+            self.warn_if_schedule_is_stale(cfg, now, bool(due or pre))
+        except Exception as exc:
+            log(f"stale-schedule check failed (continuing): {exc!r}"[:200])
         self.state["shifts"] = {k: v for k, v in self.state["shifts"].items() if k >= cutoff}
         self.save()
 
